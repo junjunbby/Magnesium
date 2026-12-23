@@ -357,6 +357,8 @@ public:
     UCLASS_COMMON_MEMBERS(AController);
 };
 
+class AFortGameMode;
+
 // ModType for AFortPlayerController::ServerModifyStat. Its ordering can vary, so prefer the reflected enum.
 enum class EStatMod : uint8
 {
@@ -536,6 +538,7 @@ public:
     static int32 ClearDroppableInventoryForAircraft(AFortPlayerControllerAthena* PlayerController,
         const char* Source, bool bRequireAircraftPassenger = false);
     static bool IsLastJoinedPlayer(AFortPlayerControllerAthena* PlayerController);
+    static bool TryGetLateJoinSafeZoneCenter(AFortGameMode* GameMode, FVector& OutCenter);
     DefHookOg(bool, ClientStreamingReadiness, AFortPlayerControllerAthena*);
     DefHookOg(void, GetPlayerViewPoint, AFortPlayerControllerAthena*, FVector&, FRotator&);
     DefHookOg(void, ServerAttemptAircraftJump_, UObject*, FFrame&);

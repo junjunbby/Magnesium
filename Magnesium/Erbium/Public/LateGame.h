@@ -33,4 +33,5 @@ public:
     static TArray<TArray<TPair<FString, int>>> GetCustomLoadout();
 
     static void EquipLoadout(AFortPlayerControllerAthena* PlayerController);
+    static void GameThreadTick();
 };

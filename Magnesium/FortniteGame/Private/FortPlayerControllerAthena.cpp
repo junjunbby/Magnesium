@@ -2261,6 +2261,12 @@ static bool TryGetSafeZoneRespawnCenter(AFortGameMode* GameMode, FVector& OutCen
     return TryUseRespawnSafeZoneCenter(SourceCenter, bAllowZero, OutCenter);
 }
 
+bool AFortPlayerControllerAthena::TryGetLateJoinSafeZoneCenter(AFortGameMode* GameMode,
+    FVector& OutCenter)
+{
+    return TryGetSafeZoneRespawnCenter(GameMode, OutCenter);
+}
+
 static bool TryGetConfiguredRespawnLocation(AFortGameMode* GameMode, FVector& OutLocation)
 {
     if (FConfiguration::bForceRespawns && FConfiguration::bMidZoneRespawning)

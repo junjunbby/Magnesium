@@ -123,6 +123,7 @@ public:
     DefUHookOg(OnAircraftExitedDropZone_);
     DefHookOg(void, FinishWorldInitialization, AFortGameMode*, AActor*);
     static int GetLateSafeZoneIndex();
+    static bool EnsureLateGameSafeZoneStarted(AFortGameMode* GameMode);
     static bool ProbeMovingSafeZonePhasePublisher();
     static int32 ResolveMovingSafeZonePreflightCapacity(AFortGameMode* GameMode,
         AFortAthenaMapInfo* MapInfo);

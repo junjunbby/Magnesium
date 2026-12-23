@@ -174,6 +174,7 @@ struct FConfiguration
     static inline std::atomic_bool bHasPickaxe{ true };
 
     static inline std::atomic_bool bLateGame{ true };
+    static inline std::atomic_bool bLategameJoin{ false };
     static inline std::atomic_int LateGameZone{ 4 }; // default starting zone; Season 27 selects its version-specific phase in the GUI
     static inline std::atomic_bool bLateGameLongZone{ false }; // zone doesnt close for a long time
 

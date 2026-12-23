@@ -6,10 +6,26 @@
 #include "../../FortniteGame/Public/FortControllerComponent_VictoryCrowns.h"
 #include "../Magnesium/Erbium/Public/Misc.h"
 #include "../Public/Configuration.h"
+#include "../Public/DiagLog.h"
+#include "../../FortniteGame/Public/FortGameMode.h"
+#include "../../FortniteGame/Public/FortGameStateAthena.h"
+#include "../../FortniteGame/Public/FortKismetLibrary.h"
+#include "../../FortniteGame/Public/FortSafeZoneIndicator.h"
+#include "../../FortniteGame/Public/BattleRoyaleGamePhaseLogic.h"
+#include "../../FortniteGame/Public/CustomSafeZoneRuntime.h"
+#include "../../Engine/Public/NetDriver.h"
 
 #include <random>
 #include <chrono>
 #include <vector>
+#include <string>
+#include <unordered_set>
+#include <algorithm>
+#include <utility>
+#include <cstddef>
+#include <cstdarg>
+#include <cstdio>
+#include <cmath>
 
 namespace
 {
@@ -2694,4 +2710,642 @@ void LateGame::EquipLoadout(AFortPlayerControllerAthena* PlayerController)
     SDK::DbgLog("[LateGame] loadout replaced controller=%p entries=%d removed=%d final=%d\n",
         (void*)PlayerController, EntriesBeforeReset, RemovedEntryCount,
         WorldInventory->Inventory.ReplicatedEntries.Num());
+}
+
+namespace
+{
+    constexpr ULONGLONG LateJoinRetryDelayMs = 1000;
+    constexpr int LateJoinMaxAttempts = 10;
+
+    struct FLateJoinPending
+    {
+        TWeakObjectPtr<AFortPlayerControllerAthena> Controller;
+        std::string PlayerName;
+        std::string LastFailureReason;
+        ULONGLONG NextAttemptMs = 0;
+        int Attempts = 0;
+    };
+
+    UWorld* GLateJoinWorld = nullptr;
+    UObject* GLateJoinMatchToken = nullptr;
+    std::unordered_set<AFortPlayerControllerAthena*> GLateJoinSeen;
+    std::unordered_set<AFortPlayerControllerAthena*> GLateJoinMatsGranted;
+    std::vector<FLateJoinPending> GLateJoinPending;
+    ULONGLONG GLateJoinLastStateLogMs = 0;
+
+    bool IsLateJoinLogEnabled()
+    {
+        return FConfiguration::bLategameJoin.load(std::memory_order_acquire) &&
+            FConfiguration::bVerboseDiag.load(std::memory_order_acquire);
+    }
+
+    void WriteLateJoinLog(const char* Format, ...)
+    {
+        if (!IsLateJoinLogEnabled())
+            return;
+
+        char Line[768]{};
+        va_list Args;
+        va_start(Args, Format);
+        vsnprintf_s(Line, sizeof(Line), _TRUNCATE, Format, Args);
+        va_end(Args);
+        if (!Line[0])
+            return;
+
+        SDK::DbgLog("%s\n", Line);
+        DiagLog::WriteLine("%s", Line);
+    }
+
+    void ResetLateJoinMatchState()
+    {
+        GLateJoinSeen.clear();
+        GLateJoinMatsGranted.clear();
+        GLateJoinPending.clear();
+        GLateJoinLastStateLogMs = 0;
+    }
+
+    std::string SanitizeLateJoinName(std::string Name)
+    {
+        if (Name.empty())
+            return "unknown";
+        for (char& Character : Name)
+        {
+            if (Character == '\r' || Character == '\n' || Character == '\t' || Character == ' ')
+                Character = '_';
+        }
+        return Name;
+    }
+
+    std::string ResolveLateJoinPlayerName(AFortPlayerControllerAthena* Controller,
+        UNetConnection* Connection)
+    {
+        if (!Controller)
+            return "unknown";
+
+        AFortPlayerStateAthena* PlayerState = IsUsableLateGameObject((UObject*)Controller->PlayerState)
+                ? (AFortPlayerStateAthena*)Controller->PlayerState : nullptr;
+        std::string Name;
+        if (PlayerState || Connection)
+        {
+            try
+            {
+                Name = GUI::GetPlayerNameGameThread(PlayerState, Connection);
+            }
+            catch (...)
+            {
+                Name.clear();
+            }
+        }
+
+        if (Name.empty())
+        {
+            char Buffer[64]{};
+            snprintf(Buffer, sizeof(Buffer), "controller-%p", (void*)Controller);
+            Name = Buffer;
+        }
+        return SanitizeLateJoinName(std::move(Name));
+    }
+
+    UFortGameStateComponent_BattleRoyaleGamePhaseLogic* ResolveLateJoinPhaseLogic(UWorld* World)
+    {
+        if (!World || VersionInfo.FortniteVersion < 25.20f)
+            return nullptr;
+
+        auto PhaseLogic = CustomSafeZoneRuntime::ResolveLiveComponentPhaseLogic(World);
+        if (!PhaseLogic)
+            PhaseLogic = UFortGameStateComponent_BattleRoyaleGamePhaseLogic::Get(World);
+        if (PhaseLogic && PhaseLogic->IsDefaultObject())
+            PhaseLogic = nullptr;
+        return PhaseLogic;
+    }
+
+    int ResolveLateJoinPhase(AFortGameStateAthena* GameState,
+        UFortGameStateComponent_BattleRoyaleGamePhaseLogic* PhaseLogic)
+    {
+        int Phase = -1;
+        if (GameState && GameState->HasGamePhase())
+            Phase = static_cast<int>(GameState->GamePhase);
+
+        if (PhaseLogic)
+        {
+            static uint32 PhaseOffset = static_cast<uint32>(-1);
+            static bool bPhaseOffsetInitialized = false;
+            if (!bPhaseOffsetInitialized)
+            {
+                bPhaseOffsetInitialized = true;
+                PhaseOffset = PhaseLogic->GetOffset("GamePhase");
+            }
+
+            if (PhaseOffset != static_cast<uint32>(-1) && PhaseOffset < 0x10000 &&
+                SDK::MemReadable((uint8*)PhaseLogic + PhaseOffset, sizeof(uint8_t)))
+            {
+                const int LogicPhase = static_cast<int>(*(uint8_t*)((uint8*)PhaseLogic + PhaseOffset));
+                if (LogicPhase > Phase)
+                    Phase = LogicPhase;
+            }
+        }
+
+        return Phase;
+    }
+
+    AFortSafeZoneIndicator* ResolveLateJoinIndicator(AFortGameMode* GameMode,
+        AFortGameStateAthena* GameState,
+        UFortGameStateComponent_BattleRoyaleGamePhaseLogic* PhaseLogic)
+    {
+        if (GameMode && GameMode->HasSafeZoneIndicator() &&
+            IsUsableLateGameObject((UObject*)GameMode->SafeZoneIndicator))
+        {
+            return GameMode->SafeZoneIndicator;
+        }
+
+        if (PhaseLogic && PhaseLogic->HasSafeZoneIndicator() &&
+            IsUsableLateGameObject((UObject*)PhaseLogic->SafeZoneIndicator))
+        {
+            return PhaseLogic->SafeZoneIndicator;
+        }
+
+        if (GameState && GameState->HasSafeZoneIndicator() &&
+            IsUsableLateGameObject((UObject*)GameState->SafeZoneIndicator))
+        {
+            return (AFortSafeZoneIndicator*)GameState->SafeZoneIndicator;
+        }
+
+        return nullptr;
+    }
+
+    bool IsLateJoinTerminal(AFortGameMode* GameMode, int Phase)
+    {
+        if (Phase >= static_cast<int>(EAthenaGamePhase::EndGame))
+            return true;
+
+        if (GameMode && GameMode->HasMatchState())
+        {
+            static const FName WaitingPostMatch(L"WaitingPostMatch");
+            if (GameMode->MatchState == WaitingPostMatch)
+                return true;
+        }
+
+        return false;
+    }
+
+    const char* ResolveLateJoinStateName(int Phase, bool bTerminal,
+        AFortSafeZoneIndicator* Indicator)
+    {
+        if (bTerminal)
+            return "ended";
+        if (Indicator)
+            return "safezone";
+        if (Phase == static_cast<int>(EAthenaGamePhase::SafeZones) ||
+            (Phase == static_cast<int>(EAthenaGamePhase::None) &&
+             GUI::gsStatus.load(std::memory_order_acquire) == StartedMatch))
+        {
+            return "forming";
+        }
+        if (Phase == static_cast<int>(EAthenaGamePhase::Aircraft))
+            return "aircraft";
+        if (Phase == static_cast<int>(EAthenaGamePhase::Warmup) ||
+            Phase == static_cast<int>(EAthenaGamePhase::Setup))
+        {
+            return "warmup";
+        }
+        return "none";
+    }
+
+    AFortPlayerPawnAthena* ResolveLateJoinPawn(AFortPlayerControllerAthena* Controller)
+    {
+        if (!IsUsableLateGameObject((UObject*)Controller))
+            return nullptr;
+
+        if (Controller->HasMyFortPawn() && IsUsableLateGameObject((UObject*)Controller->MyFortPawn))
+            return Controller->MyFortPawn;
+        if (Controller->HasPawn() && IsUsableLateGameObject((UObject*)Controller->Pawn))
+            return Controller->Pawn;
+        return nullptr;
+    }
+
+    bool IsLateJoinBot(AFortPlayerStateAthena* PlayerState)
+    {
+        return PlayerState && PlayerState->HasbIsABot() && PlayerState->bIsABot;
+    }
+
+    bool IsLateJoinTemporarilyExcluded(AFortPlayerControllerAthena* Controller,
+        AFortPlayerStateAthena* PlayerState)
+    {
+        static const FName SpectatingState(L"Spectating");
+        if (Controller && Controller->HasStateName() && Controller->StateName == SpectatingState)
+            return true;
+        if (!PlayerState)
+            return true;
+        if (PlayerState->HasbOnlySpectator() && PlayerState->bOnlySpectator)
+            return true;
+        if (PlayerState->HasDeathInfo() && FDeathInfo::HasbInitialized() &&
+            PlayerState->DeathInfo.bInitialized)
+        {
+            return true;
+        }
+        return false;
+    }
+
+    UNetConnection* FindLateJoinConnection(const std::vector<UNetConnection*>& Connections,
+        AFortPlayerControllerAthena* Controller)
+    {
+        for (auto Connection : Connections)
+        {
+            if (Connection && Connection->PlayerController == Controller)
+                return Connection;
+        }
+        return nullptr;
+    }
+
+    void CollectLateJoinConnections(UWorld* World, std::vector<UNetConnection*>& OutConnections)
+    {
+        if (!World || !World->HasNetDriver())
+            return;
+
+        auto Driver = (UNetDriver*)World->NetDriver;
+        if (!IsUsableLateGameObject((UObject*)Driver) || !Driver->HasClientConnections())
+            return;
+
+        auto& Top = Driver->ClientConnections;
+        if (Top.Num() < 0 || Top.Max() < Top.Num() || Top.Max() > 4096)
+            return;
+        if (Top.Num() > 0 && (!Top.Data || !SDK::MemReadable(Top.Data,
+                static_cast<size_t>(Top.Num()) * sizeof(UNetConnection*))))
+        {
+            return;
+        }
+
+        auto AddConnection = [&](UNetConnection* Connection)
+        {
+            if (IsUsableLateGameObject((UObject*)Connection))
+                OutConnections.push_back(Connection);
+        };
+
+        for (int32 Index = 0; Index < Top.Num(); ++Index)
+        {
+            auto Connection = Top[Index];
+            AddConnection(Connection);
+            if (!Connection || !Connection->HasChildren())
+                continue;
+
+            auto& Children = Connection->Children;
+            if (Children.Num() < 0 || Children.Max() < Children.Num() || Children.Max() > 256)
+                continue;
+            if (Children.Num() > 0 && (!Children.Data || !SDK::MemReadable(Children.Data,
+                    static_cast<size_t>(Children.Num()) * sizeof(UNetConnection*))))
+            {
+                continue;
+            }
+            for (int32 ChildIndex = 0; ChildIndex < Children.Num(); ++ChildIndex)
+                AddConnection(Children[ChildIndex]);
+        }
+    }
+
+    void LateJoinTickUnsafe()
+    {
+        UWorld* World = UWorld::GetWorld();
+        if (World != GLateJoinWorld)
+        {
+            GLateJoinWorld = World;
+            GLateJoinMatchToken = nullptr;
+            ResetLateJoinMatchState();
+        }
+        if (!World)
+        {
+            GLateJoinPending.clear();
+            return;
+        }
+
+        AFortGameMode* GameMode = World->AuthorityGameMode
+                ? (AFortGameMode*)World->AuthorityGameMode : nullptr;
+        AFortGameStateAthena* GameState = (AFortGameStateAthena*)World->GameState;
+        if (GameMode && GameMode->GameState)
+            GameState = GameMode->GameState;
+        if (!GameMode || !GameState)
+        {
+            GLateJoinPending.clear();
+            return;
+        }
+
+        if (!FConfiguration::bLategameJoin.load(std::memory_order_acquire) ||
+            !FConfiguration::bLateGame.load(std::memory_order_acquire))
+        {
+            GLateJoinPending.clear();
+            return;
+        }
+
+        if ((UObject*)GameState != GLateJoinMatchToken)
+        {
+            GLateJoinMatchToken = (UObject*)GameState;
+            ResetLateJoinMatchState();
+        }
+
+        auto PhaseLogic = ResolveLateJoinPhaseLogic(World);
+        const int Phase = ResolveLateJoinPhase(GameState, PhaseLogic);
+        AFortSafeZoneIndicator* Indicator = ResolveLateJoinIndicator(GameMode, GameState, PhaseLogic);
+        const bool bTerminal = IsLateJoinTerminal(GameMode, Phase);
+        const ULONGLONG Now = GetTickCount64();
+
+        if (FConfiguration::bVerboseDiag.load(std::memory_order_acquire))
+        {
+            if (GLateJoinLastStateLogMs == 0 || Now >= GLateJoinLastStateLogMs + 10000)
+            {
+                const int Players = GameMode->HasAlivePlayers() ? GameMode->AlivePlayers.Num() : 0;
+                WriteLateJoinLog("[Lategame] state=%s players=%d",
+                    ResolveLateJoinStateName(Phase, bTerminal, Indicator), Players);
+                GLateJoinLastStateLogMs = Now;
+            }
+        }
+        else
+        {
+            GLateJoinLastStateLogMs = 0;
+        }
+
+        const bool bSafeZonePhase = Phase == static_cast<int>(EAthenaGamePhase::SafeZones) ||
+            (Phase == static_cast<int>(EAthenaGamePhase::None) &&
+             GUI::gsStatus.load(std::memory_order_acquire) == StartedMatch);
+        if (bTerminal || (!bSafeZonePhase && !Indicator))
+        {
+            GLateJoinPending.clear();
+            return;
+        }
+
+        std::vector<UNetConnection*> Connections;
+        CollectLateJoinConnections(World, Connections);
+
+        auto FailPending = [&](FLateJoinPending& Pending, const char* Reason, bool bFinal)
+        {
+            const bool bShouldLog = Pending.LastFailureReason != Reason ||
+                Pending.Attempts <= 1 || bFinal;
+            if (bShouldLog)
+            {
+                WriteLateJoinLog("[Lategame] join failed reason=%s", Reason);
+                Pending.LastFailureReason = Reason;
+            }
+            if (bFinal)
+            {
+                if (auto* Controller = Pending.Controller.Get())
+                    GLateJoinSeen.insert(Controller);
+            }
+        };
+
+        for (size_t Index = 0; Index < GLateJoinPending.size();)
+        {
+            FLateJoinPending& Pending = GLateJoinPending[Index];
+            AFortPlayerControllerAthena* Controller = Pending.Controller.Get();
+            if (!IsUsableLateGameObject((UObject*)Controller))
+            {
+                GLateJoinPending.erase(GLateJoinPending.begin() +
+                    static_cast<std::ptrdiff_t>(Index));
+                continue;
+            }
+
+            AFortPlayerStateAthena* PlayerState =
+                IsUsableLateGameObject((UObject*)Controller->PlayerState)
+                ? (AFortPlayerStateAthena*)Controller->PlayerState : nullptr;
+            if (!PlayerState)
+            {
+                ++Index;
+                continue;
+            }
+            if (IsLateJoinBot(PlayerState))
+            {
+                GLateJoinSeen.insert(Controller);
+                GLateJoinPending.erase(GLateJoinPending.begin() +
+                    static_cast<std::ptrdiff_t>(Index));
+                continue;
+            }
+
+            if (Now < Pending.NextAttemptMs)
+            {
+                ++Index;
+                continue;
+            }
+
+            Pending.Attempts++;
+            Pending.NextAttemptMs = Now + LateJoinRetryDelayMs;
+            const bool bFinalAttempt = Pending.Attempts >= LateJoinMaxAttempts;
+            bool bRemove = false;
+            bool bSuccess = false;
+
+            AFortPlayerPawnAthena* Pawn = ResolveLateJoinPawn(Controller);
+            if (!Pawn)
+            {
+                GameMode->RestartPlayer(Controller);
+                Pawn = ResolveLateJoinPawn(Controller);
+                if (!Pawn)
+                {
+                    FailPending(Pending, "pawn-not-created", bFinalAttempt);
+                    bRemove = bFinalAttempt;
+                }
+            }
+
+            if (!bRemove && Pawn)
+            {
+                AFortSafeZoneIndicator* AttemptIndicator =
+                    ResolveLateJoinIndicator(GameMode, GameState, PhaseLogic);
+                if (!AttemptIndicator && AFortGameMode::EnsureLateGameSafeZoneStarted(GameMode))
+                {
+                    AttemptIndicator = ResolveLateJoinIndicator(GameMode, GameState, PhaseLogic);
+                }
+
+                if (!AttemptIndicator)
+                {
+                    FailPending(Pending, "safezone-start-failed", bFinalAttempt);
+                    bRemove = bFinalAttempt;
+                }
+                else
+                {
+                    FVector Center{};
+                    if (!AFortPlayerControllerAthena::TryGetLateJoinSafeZoneCenter(GameMode, Center) ||
+                        !std::isfinite(Center.X) || !std::isfinite(Center.Y) ||
+                        !std::isfinite(Center.Z))
+                    {
+                        FailPending(Pending, "no-safezone-center", bFinalAttempt);
+                        bRemove = bFinalAttempt;
+                    }
+                    else
+                    {
+                        FVector Target = Center;
+                        Target.Z += 100.0;
+                        if (!Pawn->K2_TeleportTo(Target, FRotator(0.f, 0.f, 0.f), false, true))
+                        {
+                            FailPending(Pending, "teleport-failed", bFinalAttempt);
+                            bRemove = bFinalAttempt;
+                        }
+                        else
+                        {
+                            bool bMaterialsOk = GLateJoinMatsGranted.contains(Controller);
+                            const char* MaterialsFailure = nullptr;
+                            if (!bMaterialsOk)
+                            {
+                                AFortInventory* Inventory = Controller->WorldInventory;
+                                if (!Inventory)
+                                {
+                                    MaterialsFailure = "no-inventory";
+                                }
+                                else
+                                {
+                                    auto Wood = UFortKismetLibrary::K2_GetResourceItemDefinition(
+                                        EFortResourceType::Wood);
+                                    auto Stone = UFortKismetLibrary::K2_GetResourceItemDefinition(
+                                        EFortResourceType::Stone);
+                                    auto Metal = UFortKismetLibrary::K2_GetResourceItemDefinition(
+                                        EFortResourceType::Metal);
+                                    if (!Wood || !Stone || !Metal)
+                                    {
+                                        MaterialsFailure = "missing-resource-definition";
+                                    }
+                                    else
+                                    {
+                                        Inventory->GiveItemToSingleStack(Wood, 500, false);
+                                        Inventory->GiveItemToSingleStack(Stone, 500, false);
+                                        Inventory->GiveItemToSingleStack(Metal, 500, false);
+                                        GLateJoinMatsGranted.insert(Controller);
+                                        bMaterialsOk = true;
+                                    }
+                                }
+                            }
+
+                            if (!bMaterialsOk)
+                            {
+                                FailPending(Pending,
+                                    MaterialsFailure ? MaterialsFailure : "materials-failed",
+                                    bFinalAttempt);
+                                bRemove = bFinalAttempt;
+                            }
+                            else
+                            {
+                                GLateJoinSeen.insert(Controller);
+                                WriteLateJoinLog("[Lategame] join ok player=%s",
+                                    Pending.PlayerName.c_str());
+                                bSuccess = true;
+                                bRemove = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (bRemove)
+            {
+                (void)bSuccess;
+                GLateJoinPending.erase(GLateJoinPending.begin() +
+                    static_cast<std::ptrdiff_t>(Index));
+                continue;
+            }
+            ++Index;
+        }
+
+        std::vector<AFortPlayerControllerAthena*> Controllers;
+        auto AddController = [&](AFortPlayerControllerAthena* Candidate)
+        {
+            if (!IsUsableLateGameObject((UObject*)Candidate))
+                return;
+            if (std::find(Controllers.begin(), Controllers.end(), Candidate) == Controllers.end())
+                Controllers.push_back(Candidate);
+        };
+
+        if (GameMode->HasAlivePlayers())
+        {
+            auto& Alive = GameMode->AlivePlayers;
+            if (Alive.Num() > 0 && Alive.Num() <= 4096 && Alive.Data && SDK::MemReadable(
+                    Alive.Data, static_cast<size_t>(Alive.Num()) * sizeof(AActor*)))
+            {
+                for (int32 Index = 0; Index < Alive.Num(); ++Index)
+                    AddController((AFortPlayerControllerAthena*)Alive[Index]);
+            }
+        }
+        for (auto Connection : Connections)
+        {
+            if (Connection && Connection->PlayerController)
+                AddController(Connection->PlayerController);
+        }
+
+        for (auto Controller : Controllers)
+        {
+            if (!Controller || GLateJoinSeen.contains(Controller))
+                continue;
+
+            AFortPlayerStateAthena* PlayerState =
+                IsUsableLateGameObject((UObject*)Controller->PlayerState)
+                ? (AFortPlayerStateAthena*)Controller->PlayerState : nullptr;
+            if (!PlayerState)
+                continue;
+
+            if (IsLateJoinBot(PlayerState))
+            {
+                GLateJoinSeen.insert(Controller);
+                continue;
+            }
+            if (IsLateJoinTemporarilyExcluded(Controller, PlayerState))
+                continue;
+            if (ResolveLateJoinPawn(Controller))
+            {
+                GLateJoinSeen.insert(Controller);
+                continue;
+            }
+
+            bool bAlreadyPending = false;
+            for (auto& Pending : GLateJoinPending)
+            {
+                if (Pending.Controller.Get() == Controller)
+                {
+                    bAlreadyPending = true;
+                    break;
+                }
+            }
+            if (bAlreadyPending)
+                continue;
+            if (GLateJoinPending.size() >= 64)
+                break;
+
+            FLateJoinPending Pending;
+            Pending.Controller = TWeakObjectPtr<AFortPlayerControllerAthena>(Controller);
+            Pending.PlayerName = ResolveLateJoinPlayerName(Controller,
+                FindLateJoinConnection(Connections, Controller));
+            Pending.NextAttemptMs = 0;
+
+            auto AttemptIndicator = ResolveLateJoinIndicator(GameMode, GameState, PhaseLogic);
+            const char* Mode = AttemptIndicator ? "safezone" : "forming";
+            WriteLateJoinLog("[Lategame] join request player=%s mode=%s",
+                Pending.PlayerName.c_str(), Mode);
+            GLateJoinPending.push_back(std::move(Pending));
+        }
+    }
+
+    void HandleLateJoinException()
+    {
+        static ULONGLONG LastExceptionLogMs = 0;
+        const ULONGLONG Now = GetTickCount64();
+
+        for (auto& Pending : GLateJoinPending)
+        {
+            if (auto* Controller = Pending.Controller.Get())
+            {
+                if (IsUsableLateGameObject((UObject*)Controller))
+                    GLateJoinSeen.insert(Controller);
+            }
+        }
+        GLateJoinPending.clear();
+
+        if (IsLateJoinLogEnabled() &&
+            (LastExceptionLogMs == 0 || Now >= LastExceptionLogMs + 10000))
+        {
+            LastExceptionLogMs = Now;
+            WriteLateJoinLog("[Lategame] join failed reason=exception");
+        }
+    }
+}
+
+void LateGame::GameThreadTick()
+{
+    __try
+    {
+        LateJoinTickUnsafe();
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        HandleLateJoinException();
+    }
 }

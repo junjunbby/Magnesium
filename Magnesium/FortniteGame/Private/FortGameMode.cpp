@@ -8429,6 +8429,82 @@ void SpawnInitialSafeZone(AFortGameMode* GameMode)
             ? CustomSafeZoneRuntime::ResolveRuntimeStartPhase() : 1, true);
 }
 
+bool AFortGameMode::EnsureLateGameSafeZoneStarted(AFortGameMode* GameMode)
+{
+    if (!GameMode)
+        return false;
+
+    auto GameState = (AFortGameStateAthena*)GameMode->GameState;
+    if (!GameState)
+        return false;
+
+    auto AdoptIndicator = [&](AFortSafeZoneIndicator* Indicator) -> bool
+    {
+        if (!Indicator)
+            return false;
+
+        if (GameMode->HasSafeZoneIndicator() && !GameMode->SafeZoneIndicator)
+            GameMode->SafeZoneIndicator = Indicator;
+        if (GameMode->HasbSafeZoneActive())
+            GameMode->bSafeZoneActive = true;
+        if (GameState->HasSafeZoneIndicator() && !GameState->SafeZoneIndicator)
+        {
+            GameState->SafeZoneIndicator = Indicator;
+            GameState->OnRep_SafeZoneIndicator();
+        }
+        return true;
+    };
+
+    if (GameMode->HasSafeZoneIndicator() && GameMode->SafeZoneIndicator)
+        return true;
+    if (GameState->HasSafeZoneIndicator() && GameState->SafeZoneIndicator)
+        return AdoptIndicator((AFortSafeZoneIndicator*)GameState->SafeZoneIndicator);
+
+    auto World = UWorld::GetWorld();
+    if (!World || !GameState->HasMapInfo() || !GameState->MapInfo)
+        return false;
+
+    const int StartPhase = FConfiguration::bLateGame
+            ? CustomSafeZoneRuntime::ResolveRuntimeStartPhase() : 1;
+
+    UFortGameStateComponent_BattleRoyaleGamePhaseLogic* PhaseLogic = nullptr;
+    if (VersionInfo.FortniteVersion >= 25.20f)
+        PhaseLogic = CustomSafeZoneRuntime::ResolveLiveComponentPhaseLogic(World);
+
+    if (PhaseLogic && !PhaseLogic->IsDefaultObject())
+    {
+        if (PhaseLogic->HasSafeZoneIndicator() && PhaseLogic->SafeZoneIndicator)
+            return AdoptIndicator(PhaseLogic->SafeZoneIndicator);
+
+        auto Indicator = PhaseLogic->SetupSafeZoneIndicator();
+        if (!Indicator)
+            return false;
+
+        if (!PhaseLogic->SafeZoneIndicator)
+            PhaseLogic->SafeZoneIndicator = Indicator;
+        if (PhaseLogic->HasbSafeZoneActive())
+            PhaseLogic->bSafeZoneActive = true;
+        AdoptIndicator(Indicator);
+
+        PhaseLogic->StartNewSafeZonePhase(StartPhase, true);
+        return true;
+    }
+
+    if (GameMode->HasSafeZoneIndicatorClass() && GameMode->SafeZoneIndicatorClass)
+    {
+        auto Indicator = SetupSafeZoneIndicator(GameMode);
+        if (!Indicator)
+            return false;
+
+        if (GameMode->HasbSafeZoneActive())
+            GameMode->bSafeZoneActive = true;
+        StartNewSafeZonePhase(GameMode, StartPhase, true);
+        return true;
+    }
+
+    return false;
+}
+
 void (*UpdateSafeZonesPhaseOG)(AFortGameMode* GameMode);
 void UpdateSafeZonesPhase(AFortGameMode* GameMode)
 {

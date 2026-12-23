@@ -12,6 +12,7 @@
 #include "../Public/DiagLog.h"
 #include "../Public/BotTest.h"
 #include "../Public/Events.h"
+#include "../Public/LateGame.h"
 #include "../Public/Misc.h"
 #include "../Public/PlayerLoadout.h"
 #include "../Support/Public/FaultGuard.h"
@@ -4797,6 +4798,7 @@ void GUI::SafeZoneMapGameTick()
     AFortPlayerPawnAthena::TickPendingPlayerMapIcons();
     DiagLog::TickGameThread();
     BotTest::GameThreadTick();
+    LateGame::GameThreadTick();
 }
 
 bool GameTextureBridge::ExtractToRGBA(const UTexture2D* Texture, std::vector<unsigned char>& RGBA,
@@ -11582,6 +11584,8 @@ void GUI::Init()
 
             SectionHeader("Lategame Options", SectionWidth);
             BeginSectionBody();
+
+            AtomicCheckbox("Late Game Join", FConfiguration::bLategameJoin);
 
             if (currentServerStatus < StartedMatch || bLaunchCommitted)
             {

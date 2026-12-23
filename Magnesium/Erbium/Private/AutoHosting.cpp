@@ -631,6 +631,7 @@ namespace AutoHosting
 
             Preferences["lategame"] = {
                 { "enabled", FConfiguration::bLateGame.load(std::memory_order_acquire) },
+                { "join", FConfiguration::bLategameJoin.load(std::memory_order_acquire) },
                 { "moving_bus", FConfiguration::bMovingBus.load(std::memory_order_acquire) },
                 { "long_zone", FConfiguration::bLateGameLongZone.load(std::memory_order_acquire) },
                 { "versionized_loadout", FConfiguration::bUseVersionizedLoadout.load(std::memory_order_acquire) },
@@ -977,6 +978,8 @@ namespace AutoHosting
             const auto& LateGame = ReadObject(Preferences, "lategame");
             FConfiguration::bLateGame.store(ReadBool(LateGame, "enabled", true),
                 std::memory_order_release);
+            FConfiguration::bLategameJoin.store(ReadBool(LateGame, "join", false),
+                std::memory_order_release);
             FConfiguration::bMovingBus.store(ReadBool(LateGame, "moving_bus", true),
                 std::memory_order_release);
             FConfiguration::bLateGameLongZone.store(ReadBool(LateGame, "long_zone", false),
@@ -1309,6 +1312,7 @@ namespace AutoHosting
 
         FConfiguration::LateGameZone.store(FConfiguration::IsS27() ? 1 : 4,
             std::memory_order_release);
+        FConfiguration::bLategameJoin.store(false, std::memory_order_release);
         FConfiguration::bAutoDump.store(false, std::memory_order_release);
         FConfiguration::PublishLegacyCustomSafeZone(FCustomSafeZoneNode{});
         GUI::RestoreNormalizedSafeZoneSelection(false, 0.5f, 0.5f);
