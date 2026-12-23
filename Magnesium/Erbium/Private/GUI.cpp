@@ -12681,17 +12681,36 @@ void GUI::Init()
             }
             {
                 const int BossStatus = Bosses::GStatus.load(std::memory_order_acquire);
+                const int BossReason = Bosses::GStatusReason.load(std::memory_order_acquire);
                 const bool bBossProblem = BossStatus == static_cast<int>(Bosses::EStatus::Unavailable) ||
                     BossStatus == static_cast<int>(Bosses::EStatus::Failed);
+                const bool bBossOk = BossStatus == static_cast<int>(Bosses::EStatus::Active) ||
+                    BossStatus == static_cast<int>(Bosses::EStatus::Spawning) ||
+                    BossStatus == static_cast<int>(Bosses::EStatus::Ok);
                 const ImVec4 StatusColor = bBossProblem
                     ? ImVec4(1.f, 0.32f, 0.28f, 1.f)
-                    : (BossStatus == static_cast<int>(Bosses::EStatus::Active)
+                    : (bBossOk
                         ? ImVec4(0.35f, 0.90f, 0.45f, 1.f)
                         : ImVec4(0.62f, 0.64f, 0.68f, 1.f));
-                ImGui::TextColored(StatusColor, "%s (%d/%d)",
-                    Bosses::GetStatusText(BossStatus),
-                    Bosses::GSpawned.load(std::memory_order_acquire),
-                    Bosses::GRequested.load(std::memory_order_acquire));
+                if (BossStatus == static_cast<int>(Bosses::EStatus::Unavailable))
+                {
+                    ImGui::TextColored(StatusColor, "%s reason=%s",
+                        Bosses::GetStatusText(BossStatus), Bosses::GetReasonText(BossReason));
+                }
+                else if (BossStatus == static_cast<int>(Bosses::EStatus::Spawning) ||
+                    BossStatus == static_cast<int>(Bosses::EStatus::Ok) ||
+                    BossStatus == static_cast<int>(Bosses::EStatus::Active))
+                {
+                    ImGui::TextColored(StatusColor, "%s (%d/%d)",
+                        Bosses::GetStatusText(BossStatus),
+                        Bosses::GSpawned.load(std::memory_order_acquire),
+                        Bosses::GRequested.load(std::memory_order_acquire));
+                }
+                else
+                {
+                    ImGui::TextColored(StatusColor, "%s",
+                        Bosses::GetStatusText(BossStatus));
+                }
             }
 
             EndSectionBody();

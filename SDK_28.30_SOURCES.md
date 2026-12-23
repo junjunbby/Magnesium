@@ -1,9 +1,9 @@
 # Fortnite 28.30 (Chapter 5 Season 1) – Quellen für Bot-/Boss-SDK-Daten
 
-Stand: R14, 2026-12-23. Ziel-Build: `++Fortnite+Release-28.30-CL-31511038`
+Stand: R16, 2026-12-23. Ziel-Build: `++Fortnite+Release-28.30-CL-31511038`
 (Windows, UE 5.5, Release 2024-02-22).
 
-Diese Datei dokumentiert öffentliche Quellen für die in R12–R14 gesuchten
+Diese Datei dokumentiert öffentliche Quellen für die in R12–R16 gesuchten
 Signaturen und Offsets. Vertrauensgrad:
 
 - **belegt**: Quelle nennt den Build 28.30 / CL 31511038 und enthält die Angabe direkt.
@@ -272,6 +272,85 @@ Alles aus demselben 28.30-Dump (`FortniteAI_classes.h` bzw. `FortniteGame_classe
   `OnActorSpawned` mit `Parms: 0xC`; für 28.30 gilt `0xcb0`. Paste bleibt
   **unbestätigt**.
 
+### 4b. R16: `UFortAthenaLivingWorldManager` – exakte Signaturen und Event-Identität
+
+Alles aus `LagerRuntime_classes.h` / `LagerRuntime_struct.h` / `Engine_struct.h`
+im 28.30-Dump (`Fortnite-Release-28.30.zip`, `afa0e8f`).
+
+#### Exakte Signaturen
+
+- `UFortAthenaLivingWorldManager : UGameStateComponent`, Größe `0xcb0`,
+  geerbt `0xa0` (`LagerRuntime_classes.h` Zeile 170).
+- `static UFortAthenaLivingWorldManager* GetLivingWorldManager(
+  UObject* WorldContextObject)` (Zeile 245;
+  Flags `Final|RequiredAPI|BlueprintAuthorityOnly|Native|Static|Public|BlueprintCallable|BlueprintPure`;
+  RVA `@ game+0xac8f0b8`).
+  Parameter `WorldContextObject` = `8` Bytes, Rückgabe `8` Bytes.
+- `bool TrySpawnEvent(FDataTableRowHandle EventEntry, FTransform SpawnLocation,
+  FDelegate& OnRequestFinished, int32_t& RequestID)` (Zeile 205;
+  Flags `Final|BlueprintAuthorityOnly|Native|Public|HasOutParms|HasDefaults|BlueprintCallable`;
+  RVA `@ game+0xac93738`).
+  - `EventEntry`: `FDataTableRowHandle`, Größe `0x10` (`Engine_struct.h` Zeile 5946:
+    `UDataTable* DataTable` `0x00`, `FName RowName` `0x08`, Padding `0x0c`).
+  - `SpawnLocation`: `FTransform`, Größe `0x60` (`CoreUObject_struct.h` Zeile 1198).
+  - `OnRequestFinished`: `FDelegate&`, Referenz/Out-Parameter; `FDelegate` erscheint
+    in `Engine_struct.h` mit Größe `0x0c` (z. B. `FTimelineEventEntry`), als
+    Referenz-Parameter im Buffer mit Pointer-/Struct-Größe.
+  - `RequestID`: `int32&`, `4` Bytes, Referenz/Out-Parameter.
+  - Rückgabe: `bool`, `1` Byte, `ReturnValue`.
+  - Alle vier Parameter sind `HasOutParms`; `TrySpawnEvent` wird in R16 nicht
+    aufgerufen, weil kein Boss-Event belegt ist. Der Buffer-Check ist streng
+    vorbereitet (`ValidateTrySpawnEventLayout`).
+- `void OnActorSpawned(AActor* Actor, int32_t RequestID)` (Zeile 222;
+  Flags `Final|Native|Private`; RVA `@ game+0xac90284`).
+  Parameter `8` + `4` Bytes, keine Rückgabe.
+- Weitere belegte Manager-Funktionen:
+  `TrySpawnEventWithPreDespawn(...)` (Zeile 204, RVA `game+0xac93b00`),
+  `QueryEventBudget(FDataTableRowHandle, AActor*)` (Zeile 211),
+  `CancelSpawnRequest(int32_t)` (Zeile 244),
+  `RequestEventGeneration()` (Zeile 208).
+  Felder: `DefaultLagerConfig` `0xa8`, `LagerConfigOverrides` `0xc8`,
+  `LagerEnabled` `0xd8`, `CachedConfig` `0x3c8`,
+  `RunningEncounterInstances` `0x3d0`.
+
+#### Wie ein Event identifiziert wird
+
+- Belegt ist die Event-Zeile als `FFortAthenaLivingWorldEvent : FTableRowBase`
+  (`LagerRuntime_struct.h` Zeilen 273–314, Größe `0x1b0`). Der Schlüssel ist
+  `FDataTableRowHandle` aus `UDataTable*` + `FName RowName`.
+- Die Zeile verweist über `TSoftObjectPtr<UFortAthenaLivingWorldEventData>
+  EventData` (`0x08`) bzw. `EventDatas` (`0x28`) auf
+  `UFortAthenaLivingWorldEventData : UDataAsset` (`LagerRuntime_classes.h`
+  Zeilen 151–168, Größe `0x150`).
+- `UFortAthenaLivingWorldEventData` enthält `ProviderFiltersTagQuery` `0x68`,
+  `PointProviderSelector` `0xc0`, `SpawnerDataSelector` `0xd0`,
+  `SpawnActions` `0xe0`, `ActorDescriptions` `0x140` und
+  `MinActorCountToSpawn`/`MaxActorCountToSpawn`.
+- **Kein Boss-Event belegbar**: Der Dump enthält weder DataTable-Assets noch
+  RowNames wie Boss-/Paprika-Zeilen noch einen Boss-Tag. Eine Event-Identität
+  ist nur als `FDataTableRowHandle` (DataTable + RowName) möglich; beides ist
+  für Bosse im Dump nicht enthalten.
+
+#### Boss-Klassen-Suche im Dump
+
+- `Paprika`, `AIBSD`, `BengalBasher`, `CeremonialGuard`, `DiamondHeart`,
+  `MadameMoth`, `ZebraScramble`, `Lavish`, `Fencing`, `Glacier`, `Railways`,
+  `Snooty`: **nicht im Dump**.
+- `NamedPOI` existiert nur in `JunoGameNative` (`JunoNamedPOIComponent`,
+  `FNamedPOISaveData`) und hat keinen Bezug zu Battle-Royal-Bossen.
+- Boss-Treffer sind nur PvE/Mash/Creative/UI-Klassen
+  (`FortGameModeBoss`, `FortGameStateBoss`, `FortPlayerControllerBoss`,
+  `FortAthenaMutator_BossHealthInfo`, `FortAthenaMutator_Mash`,
+  `NPCStatusWidget_AIBoss`) – kein Battle-Royal-LivingWorld-Boss.
+- **Folge R16**: Keine Blueprint-Pfade, keine Boss-Klasse, kein Boss-Event
+  benutzen. `RunBossDiscovery` prüft `FortAthenaLivingWorldManager`,
+  `GetLivingWorldManager`, `TrySpawnEvent` (Layout) und `OnActorSpawned` und
+  meldet dann `unavailable reason=no_boss_event`; Log
+  `[Bosses] event result=failed reason=no_boss_event`. Die Velora-Positionen
+  (Lavish Lair, Fencing Fields, Grand Glacier, Reckless Railways,
+  Snooty Steppes) und der Karten-Trace bleiben vorbereitet, werden aber ohne
+  Boss-Event nicht aufgerufen.
+
 ### 5. Offsets in `AFortPlayerStateAthena`
 
 - **Status 28.30: belegt** (Dump `FortniteGame_classes.h` / `Engine_classes.h`).
@@ -323,25 +402,34 @@ Alles aus demselben 28.30-Dump (`FortniteAI_classes.h` bzw. `FortniteGame_classe
 
 ## Fazit
 
-- **Belegt für 28.30**: `UAthenaAIServicePlayerBots::SpawnAI` (3 Parameter,
-  Rückgabe `APawn*`), Service-Fundwege über `UFortAISystem::AIServiceManager`
-  (`0x210`) / `AIServices` (`0x50`), `AthenaAIBlueprintLibrary::GetAIServicePlayerBots`
-  und `CachedAIServicePlayerBots` (`0x890`), `UFortAthenaAISpawnerData::CreateComponentListFromClass`
-  und `CreateComponentList`, `UFortAthenaAISpawnerDataComponentList::OverrideComponentClass`,
+- **Belegt für 28.30**: `UFortAthenaLivingWorldManager` mit
+  `GetLivingWorldManager(UObject*) -> Manager*`,
+  `TrySpawnEvent(FDataTableRowHandle, FTransform, FDelegate&, int32_t&) -> bool`
+  und `OnActorSpawned(AActor*, int32_t)`, Event-Zeile
+  `FFortAthenaLivingWorldEvent` / `UFortAthenaLivingWorldEventData`;
+  `UAthenaAIServicePlayerBots::SpawnAI` (3 Parameter, Rückgabe `APawn*`),
+  Service-Fundwege über `UFortAISystem::AIServiceManager` (`0x210`) /
+  `AIServices` (`0x50`), `AthenaAIBlueprintLibrary::GetAIServicePlayerBots`
+  und `CachedAIServicePlayerBots` (`0x890`),
+  `UFortAthenaAISpawnerData::CreateComponentListFromClass` und
+  `CreateComponentList`,
+  `UFortAthenaAISpawnerDataComponentList::OverrideComponentClass`,
   `UFortAthenaPlayerBotSpawnerData` sowie die Komponenten `CosmeticLoadout`,
   `AIBotAffiliation`, `AIBotGameplay`, `RandomInventory`/`AIBotInventory` und
   `PlayerBotSkillset`, `UAthenaAISpawner::RequestSpawn` (3 Parameter),
   `UAthenaAISpawnerDataComponentList` (Größe `0x88`, keine Felder),
-  `UFortAthenaLivingWorldManager` (Größe `0xcb0`, `OnActorSpawned`, Spawn-API),
   Offsets `TeamIndex 0x10F1`, `SquadId 0x125C`, `PlayerNamePrivate 0x328`,
   `bIsABot 0x29A` sowie weitere Layout-Felder.
+- **Nicht belegt**: Boss-Event-RowName/DataTable, Boss-Klassen (Paprika/AIBSD).
 - **Weiter offen**: Laufzeitverhalten von `SpawnAI` und der zusammengebauten
   ComponentList im 28.30-Spiel (ob der Dienst existiert, die Overrides greifen
   und ein vollständiger Bot mit Skin, Team, Name, Loadout/Waffen und Skill
   entsteht),
   `UFortServerBotManagerAthena::SpawnBot` (Klasse fehlt im 28.30-Dump),
   `UAthenaAISystem::PlayerBotManager` (im Dump nicht vorhanden) und die
-  Boss-Pfade `BP_AIBSD_PaprikaBoss_*_C`.
+  Boss-Pfade `BP_AIBSD_PaprikaBoss_*_C` sowie ein Boss-Event
+  (`FDataTableRowHandle`/RowName) – R16 meldet dafür ehrlich
+  `unavailable reason=no_boss_event`.
 - Für diese offenen Punkte bleibt JunJuns `Magnesium_BotSDK.txt` der belastbare
   Weg; die Laufzeitprüfung validiert weiterhin, statt zu raten.
 - Kein Spieltest möglich; Build-Prüfung über den Workflow.
