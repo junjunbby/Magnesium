@@ -11877,8 +11877,9 @@ namespace
         const int AfterAlive = CountNativeAliveBots(GameMode, GameState);
         bool bAccepted = NewState != nullptr || AfterAlive > BeforeAlive;
         bool bQueued = false;
+        bool bForcedFailure = false;
 
-        if (!bAccepted && ReturnParam.bFound && ReturnParam.Offset <= ParamsBuffer.size() &&
+        if (ReturnParam.bFound && ReturnParam.Offset <= ParamsBuffer.size() &&
             ReturnParam.Size <= ParamsBuffer.size() - ReturnParam.Offset)
         {
             const uint8* ReturnData = ParamsBuffer.data() + ReturnParam.Offset;
@@ -11886,11 +11887,23 @@ namespace
             {
                 void* ReturnValue = nullptr;
                 std::memcpy(&ReturnValue, ReturnData, sizeof(void*));
-                bAccepted = ReturnValue != nullptr;
+                if (ReturnValue == nullptr)
+                {
+                    // R15: a nullptr result from SpawnAI is a clean failure even if
+                    // another state changed during the call.
+                    bForcedFailure = true;
+                    OutReason = (Path && std::strcmp(Path, "spawnai") == 0)
+                        ? "returned_null" : "returned_zero";
+                }
+                else
+                {
+                    bAccepted = true;
+                }
             }
             else if (ReturnParam.Size == 1)
             {
-                bAccepted = *ReturnData != 0;
+                if (*ReturnData != 0)
+                    bAccepted = true;
             }
             else if (ReturnParam.Size == 4)
             {
@@ -11898,15 +11911,21 @@ namespace
                 std::memcpy(&ReturnValue, ReturnData, sizeof(int32));
                 if (std::strcmp(Path, "spawner") == 0)
                 {
-                    bAccepted = ReturnValue >= 0;
-                    bQueued = bAccepted;
+                    if (ReturnValue >= 0)
+                    {
+                        bAccepted = true;
+                        bQueued = true;
+                    }
                 }
-                else
+                else if (ReturnValue != 0)
                 {
-                    bAccepted = ReturnValue != 0;
+                    bAccepted = true;
                 }
             }
         }
+
+        if (bForcedFailure)
+            return false;
 
         if (bAccepted)
         {
@@ -11920,6 +11939,7 @@ namespace
             OutReason = "no_bot_spawned";
         return false;
     }
+
 
     AFortPlayerControllerAthena* FindHostController(UWorld* World, AFortGameMode* GameMode)
     {
@@ -12316,10 +12336,25 @@ namespace
         BotReportAddPath(Line);
     }
 
+    bool IsLayoutHintReason(const std::string& Reason)
+    {
+        return Reason == "layout_mismatch" ||
+            Reason == "component_list_missing" ||
+            Reason == "spawnailist_class_missing" ||
+            Reason == "spawnailist_data_class_missing" ||
+            Reason == "spawnailist_cdo_missing" ||
+            Reason == "spawnailist_layout_mismatch" ||
+            Reason == "spawnailist_create_missing" ||
+            Reason == "spawnailist_type_mismatch";
+    }
+
     bool RunSpawnAttempt(UWorld* World, AFortGameMode* GameMode,
         AFortGameStateAthena* GameState, UObject* BotManager,
-        AFortPlayerControllerAthena* HostController, FNativeBotsRuntimeState& State)
+        AFortPlayerControllerAthena* HostController, FNativeBotsRuntimeState& State,
+        bool* OutLayoutHintOnly = nullptr)
     {
+        if (OutLayoutHintOnly)
+            *OutLayoutHintOnly = true;
         AActor* HostPawn = nullptr;
         if (HostController)
         {
@@ -12432,6 +12467,8 @@ namespace
                 ++State.SpawnAiFail;
             if (bOk)
                 return true;
+            if (OutLayoutHintOnly && !IsLayoutHintReason(Reason))
+                *OutLayoutHintOnly = false;
         }
 
         // 2) UAthenaAISpawner::RequestSpawn (28.30 dump)
@@ -12480,6 +12517,8 @@ namespace
                 ++State.SpawnerFail;
             if (bOk)
                 return true;
+            if (OutLayoutHintOnly && !IsLayoutHintReason(Reason))
+                *OutLayoutHintOnly = false;
         }
 
         // 3) Reflection candidate
@@ -12521,6 +12560,8 @@ namespace
                 ++State.ReflectionFail;
             if (bOk)
                 return true;
+            if (OutLayoutHintOnly && !IsLayoutHintReason(Reason))
+                *OutLayoutHintOnly = false;
         }
         return false;
     }
@@ -12780,8 +12821,9 @@ namespace
             GNativeBotsState.Spawned < Requested && Alive < Requested &&
             (GNativeBotsState.NextAttemptMs == 0 || Now >= GNativeBotsState.NextAttemptMs))
         {
+            bool bLayoutHintOnly = false;
             const bool bSpawned = RunSpawnAttempt(World, GameMode, GameState, BotManager,
-                HostController, GNativeBotsState);
+                HostController, GNativeBotsState, &bLayoutHintOnly);
             GNativeBotsState.NextAttemptMs = Now + 1000;
             if (bSpawned)
             {
@@ -12792,14 +12834,25 @@ namespace
             else
             {
                 ++GNativeBotsState.Failed;
-                ++GNativeBotsState.Streak;
-                if (GNativeBotsState.Streak >= 5)
+                if (bLayoutHintOnly)
                 {
-                    GNativeBotsState.bFailedTerminal = true;
-                    bJustFailed = true;
+                    // R15: layout hints are not spawn failures and do not count
+                    // toward the 5-failure terminal stop.
                     WriteNativeBotsEventLog(
-                        "[Bots] status=failed reason=streak_limit failed=%d",
-                        GNativeBotsState.Failed);
+                        "[Bots] spawn hint=layout_mismatch streak_unchanged=%d failed=%d",
+                        GNativeBotsState.Streak, GNativeBotsState.Failed);
+                }
+                else
+                {
+                    ++GNativeBotsState.Streak;
+                    if (GNativeBotsState.Streak >= 5)
+                    {
+                        GNativeBotsState.bFailedTerminal = true;
+                        bJustFailed = true;
+                        WriteNativeBotsEventLog(
+                            "[Bots] status=failed reason=streak_limit failed=%d",
+                            GNativeBotsState.Failed);
+                    }
                 }
             }
             Alive = CountNativeAliveBots(GameMode, GameState);
