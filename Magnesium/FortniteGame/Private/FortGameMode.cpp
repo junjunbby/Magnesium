@@ -9019,6 +9019,7 @@ namespace
         UFunction* Function = nullptr;
         std::string FunctionName;
         std::string ClassName;
+        std::string Source;
 
         bool IsValid() const
         {
@@ -9031,6 +9032,7 @@ namespace
             Function = nullptr;
             FunctionName.clear();
             ClassName.clear();
+            Source.clear();
         }
     };
 
@@ -9046,6 +9048,22 @@ namespace
     };
 
     FNativeBotsRuntimeState GNativeBotsState;
+
+    // R8 activates the wrapper-driven direct spawn path here.
+    constexpr bool kBotSdkDirectSpawnEnabled = false;
+
+    struct FBotSdkLayoutState
+    {
+        bool bChecked = false;
+        bool bManagerOk = false;
+        bool bSystemOk = false;
+        bool bSpawnerOk = false;
+        bool bControllerOk = false;
+        bool bPlayerStateOk = false;
+        bool bWorldAISystemOk = false;
+    };
+
+    FBotSdkLayoutState GBotSdkLayoutState;
 
     void ResetNativeBotsMatchState()
     {
@@ -9074,6 +9092,153 @@ namespace
 
         SDK::DbgLog("%s\n", Line);
         DiagLog::WriteLine("%s", Line);
+    }
+
+    void LogBotSdkLayoutMismatch(const char* ClassName, const char* FieldName,
+        uint32 Expected, uint32 Real)
+    {
+        WriteNativeBotsLog("[BotSDK] layout mismatch class=%s field=%s expected=0x%X real=0x%X",
+            ClassName ? ClassName : "<none>", FieldName ? FieldName : "<none>",
+            Expected, Real);
+    }
+
+    bool ValidateBotSdkLayoutUnsafe(FBotSdkLayoutState& OutState)
+    {
+        OutState = FBotSdkLayoutState();
+        OutState.bChecked = true;
+        OutState.bManagerOk = true;
+        OutState.bSystemOk = true;
+        OutState.bSpawnerOk = true;
+        OutState.bControllerOk = true;
+        OutState.bPlayerStateOk = true;
+        OutState.bWorldAISystemOk = true;
+
+        auto MarkClassFailed = [&OutState](const char* ClassName)
+        {
+            if (!ClassName)
+                return;
+            if (std::strcmp(ClassName, "UFortServerBotManagerAthena") == 0)
+                OutState.bManagerOk = false;
+            else if (std::strcmp(ClassName, "UAthenaAISystem") == 0 ||
+                std::strcmp(ClassName, "UFortAISystem") == 0)
+                OutState.bSystemOk = false;
+            else if (std::strcmp(ClassName, "UAthenaAISpawner") == 0)
+                OutState.bSpawnerOk = false;
+            else if (std::strcmp(ClassName, "AFortAthenaAIBotController") == 0)
+                OutState.bControllerOk = false;
+            else if (std::strcmp(ClassName, "AFortPlayerStateAthena") == 0)
+                OutState.bPlayerStateOk = false;
+            else if (std::strcmp(ClassName, "UWorld") == 0)
+                OutState.bWorldAISystemOk = false;
+        };
+
+        const char* RequiredClasses[] = {
+            "UFortServerBotManagerAthena", "UAthenaAISystem", "UFortAISystem",
+            "UAthenaAISpawner", "AFortAthenaAIBotController", "AFortPlayerStateAthena",
+            "UWorld"
+        };
+        for (const char* WrapperName : RequiredClasses)
+        {
+            const UClass* Class = SDK::FindClass(WrapperName + 1);
+            if (!Class || !SDK::MemReadable(Class, sizeof(UClass)) || Class->GetPropertiesSize() <= 0)
+            {
+                LogBotSdkLayoutMismatch(WrapperName, "<class>", 0x1, 0x0);
+                MarkClassFailed(WrapperName);
+            }
+        }
+
+        for (int32 Index = 0; Index < BotSdkLayout::GFieldCount; ++Index)
+        {
+            const auto& Rule = BotSdkLayout::GFields[Index];
+            const UClass* Class = SDK::FindClass(Rule.ClassName + 1);
+            if (!Class || !SDK::MemReadable(Class, sizeof(UClass)))
+            {
+                if (!Rule.bOptional)
+                    LogBotSdkLayoutMismatch(Rule.ClassName, Rule.FieldName, 0x1, 0x0);
+                MarkClassFailed(Rule.ClassName);
+                continue;
+            }
+
+            const UField* Property = Class->GetProperty(Rule.FieldName);
+            if (!Property)
+            {
+                if (!Rule.bOptional)
+                {
+                    LogBotSdkLayoutMismatch(Rule.ClassName, Rule.FieldName, 0x1, 0x0);
+                    MarkClassFailed(Rule.ClassName);
+                }
+                continue;
+            }
+            if (!SDK::MemReadable(Property, 0x40))
+            {
+                LogBotSdkLayoutMismatch(Rule.ClassName, Rule.FieldName, 0x1, 0x0);
+                MarkClassFailed(Rule.ClassName);
+                continue;
+            }
+
+            const uint32 RealOffset = SDK::ReadPropertyOffset(
+                GetFromOffset<uint32>(Property, Offsets::Offset_Internal));
+            const uint32 RealSize = GetFromOffset<uint32>(Property, Offsets::ElementSize);
+            const int32 ClassSize = Class->GetPropertiesSize();
+            bool bOk = true;
+
+            if (Rule.ExpectedOffset != 0 && RealOffset != Rule.ExpectedOffset)
+            {
+                LogBotSdkLayoutMismatch(Rule.ClassName, Rule.FieldName,
+                    Rule.ExpectedOffset, RealOffset);
+                bOk = false;
+            }
+            else if (RealSize != Rule.ExpectedSize)
+            {
+                LogBotSdkLayoutMismatch(Rule.ClassName, Rule.FieldName,
+                    Rule.ExpectedSize, RealSize);
+                bOk = false;
+            }
+            else if (Rule.Alignment > 1 && (RealOffset % Rule.Alignment) != 0)
+            {
+                const uint32 ExpectedAligned = RealOffset - (RealOffset % Rule.Alignment);
+                LogBotSdkLayoutMismatch(Rule.ClassName, Rule.FieldName,
+                    ExpectedAligned, RealOffset);
+                bOk = false;
+            }
+            else if (ClassSize > 0 && (RealOffset > static_cast<uint32>(ClassSize) ||
+                RealSize > static_cast<uint32>(ClassSize) - RealOffset))
+            {
+                const uint32 MaxOffset = ClassSize >= static_cast<int32>(RealSize)
+                    ? static_cast<uint32>(ClassSize) - RealSize : 0;
+                LogBotSdkLayoutMismatch(Rule.ClassName, Rule.FieldName,
+                    MaxOffset, RealOffset);
+                bOk = false;
+            }
+
+            if (!bOk)
+                MarkClassFailed(Rule.ClassName);
+        }
+
+        WriteNativeBotsLog(
+            "[BotSDK] layout check manager=%d system=%d spawner=%d controller=%d playerstate=%d world_ai=%d",
+            OutState.bManagerOk ? 1 : 0, OutState.bSystemOk ? 1 : 0,
+            OutState.bSpawnerOk ? 1 : 0, OutState.bControllerOk ? 1 : 0,
+            OutState.bPlayerStateOk ? 1 : 0, OutState.bWorldAISystemOk ? 1 : 0);
+        return OutState.bManagerOk && OutState.bSystemOk && OutState.bSpawnerOk &&
+            OutState.bControllerOk && OutState.bPlayerStateOk && OutState.bWorldAISystemOk;
+    }
+
+    void RunBotSdkLayoutCheck() noexcept
+    {
+        if (GBotSdkLayoutState.bChecked)
+            return;
+        GBotSdkLayoutState.bChecked = true;
+        __try
+        {
+            ValidateBotSdkLayoutUnsafe(GBotSdkLayoutState);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            GBotSdkLayoutState = FBotSdkLayoutState();
+            GBotSdkLayoutState.bChecked = true;
+            LogBotSdkLayoutMismatch("BotSDK", "layout_check", 0x1, 0x0);
+        }
     }
 
     int CountNativeAliveBots(AFortGameMode* GameMode, AFortGameStateAthena* GameState)
@@ -9478,6 +9643,7 @@ namespace
                         Context.Candidate.Function = const_cast<UFunction*>(Function);
                         Context.Candidate.FunctionName = FunctionName;
                         Context.Candidate.ClassName = ClassName;
+                        Context.Candidate.Source = "reflection";
                         return;
                     }
                 }
@@ -9510,6 +9676,31 @@ namespace
         return false;
     }
 
+    bool TryBuildWrapperSpawnCandidate(UObject* BotManager, FBotSdkSpawnCandidate& OutCandidate)
+    {
+        if (!GBotSdkLayoutState.bManagerOk || !IsSaneObject(BotManager) || !BotManager->Class)
+            return false;
+
+        const UClass* ManagerClass = UFortServerBotManagerAthena::StaticClass();
+        if (!ManagerClass || !SDK::MemReadable(ManagerClass, sizeof(UClass)) ||
+            !BotManager->IsA(ManagerClass))
+        {
+            return false;
+        }
+
+        auto Wrapper = reinterpret_cast<UFortServerBotManagerAthena*>(BotManager);
+        UFunction* Function = Wrapper->FindSpawnBotFunction();
+        if (!Function || !IsSaneObject(reinterpret_cast<UObject*>(Function)))
+            return false;
+
+        OutCandidate.Object = BotManager;
+        OutCandidate.Function = Function;
+        OutCandidate.FunctionName = SafeSdkName(Function->GetName());
+        OutCandidate.ClassName = "FortServerBotManagerAthena";
+        OutCandidate.Source = "wrapper";
+        return true;
+    }
+
     bool DiscoverBotSdkUnsafe(UWorld* World, AFortGameMode* GameMode,
         AFortGameStateAthena* GameState, UObject* BotManager, FNativeBotsRuntimeState& State)
     {
@@ -9525,6 +9716,12 @@ namespace
             {
                 WriteNativeBotsLog("[BotSDK] class=%s dump=failed reason=exception",
                     ClassName.c_str());
+            }
+            if (TryBuildWrapperSpawnCandidate(BotManager, Context.Candidate))
+            {
+                WriteNativeBotsLog("[BotSDK] spawn candidate source=wrapper fn=%s class=%s object=%s",
+                    Context.Candidate.FunctionName.c_str(),
+                    Context.Candidate.ClassName.c_str(), ObjectName.c_str());
             }
             CheckBotSpawnCandidate(BotManager, ClassName, Context);
         }
@@ -9640,7 +9837,8 @@ namespace
         State.SpawnCandidate = Context.Candidate;
         if (State.SpawnCandidate.IsValid())
         {
-            WriteNativeBotsLog("[BotSDK] spawn candidate fn=%s class=%s object=%s",
+            WriteNativeBotsLog("[BotSDK] spawn candidate source=%s fn=%s class=%s object=%s",
+                State.SpawnCandidate.Source.empty() ? "unknown" : State.SpawnCandidate.Source.c_str(),
                 State.SpawnCandidate.FunctionName.c_str(),
                 State.SpawnCandidate.ClassName.c_str(),
                 GetSdkObjectName(State.SpawnCandidate.Object).c_str());
@@ -9815,6 +10013,14 @@ namespace
             return;
         }
 
+        if (Candidate.Source == "wrapper" && !kBotSdkDirectSpawnEnabled)
+        {
+            WriteNativeBotsLog(
+                "[BotSDK] spawn prepared source=wrapper fn=%s result=deferred reason=r8_direct_spawn_disabled",
+                Candidate.FunctionName.c_str());
+            return;
+        }
+
         std::vector<uint8> ParamsBuffer;
         std::string Reason;
         if (!PrepareBotSpawnParams(Candidate.Function, World, GameMode, GameState, BotManager,
@@ -9852,6 +10058,8 @@ namespace
             GNativeBotsState.LoggedUnavailableReason.clear();
             return;
         }
+
+        RunBotSdkLayoutCheck();
 
         UWorld* World = UWorld::GetWorld();
         AFortGameMode* GameMode = World && World->AuthorityGameMode

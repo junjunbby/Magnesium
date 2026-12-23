@@ -4,3 +4,4 @@
 #include "Core.h"
 #include "Defs.h"
 #include "Engine.h"
+#include "AthenaAI.h"

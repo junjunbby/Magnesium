@@ -211,15 +211,7 @@ public:
     DEFINE_FUNC(OnNavigationBoundsUpdated, void);
 };
 
-class UFortServerBotManagerAthena : public UObject
-{
-public:
-    UCLASS_COMMON_MEMBERS(UFortServerBotManagerAthena);
-
-    DEFINE_PROP(CachedGameState, AActor*);
-    DEFINE_PROP(CachedGameMode, AActor*);
-    DEFINE_PROP(CachedBotMutator, AActor*);
-};
+// UFortServerBotManagerAthena is defined in SDK/AthenaAI.h (R7).
 
 class AFortGameStateAthena : public AActor
 {
