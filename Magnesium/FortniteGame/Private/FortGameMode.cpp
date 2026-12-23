@@ -36,8 +36,12 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#include <unordered_set>
+#include <algorithm>
+#include <cctype>
 #include <cstdarg>
 #include <cstdio>
+#include <cstring>
 
 void ShowFoundation(const ABuildingFoundation* Foundation)
 {
@@ -9009,12 +9013,36 @@ void AFortGameMode::PostLoadHook()
 
 namespace
 {
+    struct FBotSdkSpawnCandidate
+    {
+        UObject* Object = nullptr;
+        UFunction* Function = nullptr;
+        std::string FunctionName;
+        std::string ClassName;
+
+        bool IsValid() const
+        {
+            return Object && Function && !FunctionName.empty();
+        }
+
+        void Reset()
+        {
+            Object = nullptr;
+            Function = nullptr;
+            FunctionName.clear();
+            ClassName.clear();
+        }
+    };
+
     struct FNativeBotsRuntimeState
     {
         UWorld* World = nullptr;
         UObject* GameState = nullptr;
         ULONGLONG LastStateLogMs = 0;
         std::string LoggedUnavailableReason;
+        bool bDiscoveryDone = false;
+        bool bSpawnAttemptDone = false;
+        FBotSdkSpawnCandidate SpawnCandidate;
     };
 
     FNativeBotsRuntimeState GNativeBotsState;
@@ -9023,6 +9051,9 @@ namespace
     {
         GNativeBotsState.LastStateLogMs = 0;
         GNativeBotsState.LoggedUnavailableReason.clear();
+        GNativeBotsState.bDiscoveryDone = false;
+        GNativeBotsState.bSpawnAttemptDone = false;
+        GNativeBotsState.SpawnCandidate.Reset();
     }
 
     void WriteNativeBotsLog(const char* Format, ...)
@@ -9033,7 +9064,7 @@ namespace
             return;
         }
 
-        char Line[512]{};
+        char Line[900]{};
         va_list Args;
         va_start(Args, Format);
         vsnprintf_s(Line, sizeof(Line), _TRUNCATE, Format, Args);
@@ -9061,6 +9092,750 @@ namespace
         if (Alive == 0 && GameMode && GameMode->HasAliveBots())
             Alive = GameMode->AliveBots.Num();
         return Alive;
+    }
+
+    bool ContainsAsciiInsensitive(const std::string& Value, const char* Token)
+    {
+        if (!Token || !Token[0] || Value.size() < std::strlen(Token))
+            return false;
+        const size_t TokenLength = std::strlen(Token);
+        for (size_t Start = 0; Start + TokenLength <= Value.size(); ++Start)
+        {
+            bool bMatch = true;
+            for (size_t Offset = 0; Offset < TokenLength; ++Offset)
+            {
+                const unsigned char Left = static_cast<unsigned char>(Value[Start + Offset]);
+                const unsigned char Right = static_cast<unsigned char>(Token[Offset]);
+                if (std::tolower(Left) != std::tolower(Right))
+                {
+                    bMatch = false;
+                    break;
+                }
+            }
+            if (bMatch)
+                return true;
+        }
+        return false;
+    }
+
+    bool IsBotSdkNameMatch(const std::string& Name)
+    {
+        return ContainsAsciiInsensitive(Name, "AISystem") ||
+            ContainsAsciiInsensitive(Name, "AISpawner") ||
+            ContainsAsciiInsensitive(Name, "BotManager") ||
+            ContainsAsciiInsensitive(Name, "Phoebe");
+    }
+
+    bool EqualsAsciiInsensitive(const std::string& Value, const char* Expected)
+    {
+        if (!Expected || Value.size() != std::strlen(Expected))
+            return false;
+        for (size_t Index = 0; Index < Value.size(); ++Index)
+        {
+            const unsigned char Left = static_cast<unsigned char>(Value[Index]);
+            const unsigned char Right = static_cast<unsigned char>(Expected[Index]);
+            if (std::tolower(Left) != std::tolower(Right))
+                return false;
+        }
+        return true;
+    }
+
+    bool IsExactBotSpawnFunctionName(const std::string& Name)
+    {
+        return EqualsAsciiInsensitive(Name, "SpawnBot") ||
+            EqualsAsciiInsensitive(Name, "SpawnPlayerBot") ||
+            EqualsAsciiInsensitive(Name, "RequestBotSpawn") ||
+            EqualsAsciiInsensitive(Name, "SpawnAI");
+    }
+
+    std::string SafeSdkName(const FName& Name)
+    {
+        std::string Result = Name.ToSDKString().c_str();
+        if (Result.size() > 128)
+            Result.resize(128);
+        return Result;
+    }
+
+    std::string GetSdkObjectName(const UObject* Object)
+    {
+        if (!Object || !SDK::MemReadable(Object, sizeof(UObject)))
+            return {};
+        return SafeSdkName(Object->Name);
+    }
+
+    std::string GetSdkClassName(const UClass* Class)
+    {
+        if (!Class || !SDK::MemReadable(Class, sizeof(UClass)))
+            return {};
+        return SafeSdkName(Class->Name);
+    }
+
+    bool TryReadModernFieldClassNameUnsafe(const UField* Field, char* Out, size_t OutSize)
+    {
+        if (!Field || !Out || OutSize < 2)
+            return false;
+        Out[0] = '\0';
+        if (!SDK::MemReadable(Field, 0x10))
+            return false;
+
+        // Typical FField layout: FFieldClass* at +0x8, FFieldClass::Name (FName) at +0.
+        void* FieldClass = *reinterpret_cast<void**>(reinterpret_cast<const uint8*>(Field) + 0x8);
+        if (!FieldClass || !SDK::MemReadable(FieldClass, 0x30))
+            return false;
+
+        const FName Candidate = *reinterpret_cast<const FName*>(FieldClass);
+        if (Candidate.ComparisonIndex <= 0 || Candidate.ComparisonIndex > 0x1000000)
+            return false;
+
+        auto Text = Candidate.ToSDKString();
+        const size_t Length = Text.size();
+        if (Length < 4 || Length >= OutSize)
+            return false;
+        for (size_t Index = 0; Index < Length; ++Index)
+        {
+            const unsigned char Character = static_cast<unsigned char>(Text[Index]);
+            if (Character < 0x20 || Character > 0x7e)
+                return false;
+        }
+
+        const char* Raw = Text.c_str();
+        if (!std::strstr(Raw, "Property") && !std::strstr(Raw, "Field") &&
+            !std::strstr(Raw, "Struct") && !std::strstr(Raw, "Class") &&
+            !std::strstr(Raw, "Delegate") && !std::strstr(Raw, "Enum"))
+        {
+            return false;
+        }
+
+        std::memcpy(Out, Raw, Length + 1);
+        return true;
+    }
+
+    bool TryReadModernFieldClassName(const UField* Field, char* Out, size_t OutSize) noexcept
+    {
+        __try
+        {
+            return TryReadModernFieldClassNameUnsafe(Field, Out, OutSize);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            if (Out && OutSize)
+                Out[0] = '\0';
+            return false;
+        }
+    }
+
+    std::string GetBotSdkPropertyTypeLabel(const UField* Field, bool bModern)
+    {
+        if (bModern)
+        {
+            char Buffer[96]{};
+            if (TryReadModernFieldClassName(Field, Buffer, sizeof(Buffer)))
+                return Buffer;
+            return "unknown";
+        }
+
+        if (Field && SDK::MemReadable(Field, sizeof(UObject)) && Field->Class &&
+            SDK::MemReadable(Field->Class, sizeof(UClass)))
+        {
+            return SafeSdkName(Field->Class->Name);
+        }
+        return "unknown";
+    }
+
+    std::string BuildBotSdkParamSummary(const UFunction* Function)
+    {
+        if (!Function)
+            return "none";
+
+        auto Params = Function->GetParamsNamed();
+        std::string Summary;
+        size_t Count = 0;
+        for (const auto& Param : Params.NameOffsetMap)
+        {
+            if (Count >= 8)
+            {
+                Summary += ";+more";
+                break;
+            }
+            if (Count)
+                Summary += ";";
+
+            std::string Name = Param.Name.c_str();
+            if (Name.size() > 40)
+                Name.resize(40);
+
+            char Buffer[192]{};
+            std::snprintf(Buffer, sizeof(Buffer), "%s:size=%u:flags=0x%llx:off=%u",
+                Name.c_str(), Param.ElementSize, (unsigned long long)Param.PropertyFlags,
+                Param.Offset);
+            Summary += Buffer;
+            ++Count;
+        }
+
+        if (Summary.empty())
+            return "none";
+        if (Summary.size() > 300)
+        {
+            Summary.resize(300);
+            Summary += "...";
+        }
+        return Summary;
+    }
+
+    struct FBotSdkDiscoveryContext
+    {
+        std::unordered_set<const UClass*> DumpedClasses;
+        std::unordered_set<const UClass*> MatchedClasses;
+        int32 DumpedClassCount = 0;
+        int32 SkippedClassCount = 0;
+        int32 FoundObjectCount = 0;
+        int32 OmittedObjectCount = 0;
+        FBotSdkSpawnCandidate Candidate;
+    };
+
+    void DumpBotSdkClassUnsafe(const UClass* Class, const char* Source,
+        FBotSdkDiscoveryContext& Context)
+    {
+        if (!Class || !SDK::MemReadable(Class, sizeof(UClass)))
+            return;
+        if (Context.DumpedClasses.contains(Class))
+            return;
+        if (Context.DumpedClassCount >= 24)
+        {
+            ++Context.SkippedClassCount;
+            return;
+        }
+
+        Context.DumpedClasses.insert(Class);
+        ++Context.DumpedClassCount;
+
+        const std::string ClassName = GetSdkClassName(Class);
+        const UStruct* Super = Class->GetSuper();
+        const std::string SuperName = Super ? GetSdkObjectName(reinterpret_cast<const UObject*>(Super)) : std::string();
+        WriteNativeBotsLog("[BotSDK] class=%s source=%s super=%s", ClassName.c_str(),
+            Source ? Source : "unknown", SuperName.c_str());
+
+        int32 EmittedLines = 0;
+        int32 OmittedLines = 0;
+        auto CanEmit = [&]() -> bool
+        {
+            if (EmittedLines < 200)
+            {
+                ++EmittedLines;
+                return true;
+            }
+            ++OmittedLines;
+            return false;
+        };
+
+        const bool bModernFields = VersionInfo.FortniteVersion >= 12.10f;
+        int32 SuperDepth = 0;
+        for (const UStruct* Current = Class; Current && SuperDepth < 32;
+            Current = Current->GetSuper(), ++SuperDepth)
+        {
+            if (!SDK::MemReadable(Current, sizeof(UStruct)))
+                break;
+
+            const std::string OwnerName = SafeSdkName(Current->Name);
+            const UField* Child = Current->GetChildren();
+            for (int32 Guard = 0; Child && Guard < 100000; ++Guard)
+            {
+                if (!SDK::MemReadable(Child, sizeof(UObject)))
+                    break;
+                const UClass* ChildClass = Child->Class;
+                if (!ChildClass || !SDK::MemReadable(ChildClass, sizeof(UClass)))
+                    break;
+                const UField* Next = Child->GetNext();
+
+                if ((ChildClass->GetCastFlags() & 0x80000) != 0)
+                {
+                    const UFunction* Function = reinterpret_cast<const UFunction*>(Child);
+                    const std::string FunctionName = SafeSdkName(Function->GetName());
+                    const std::string ParamsText = BuildBotSdkParamSummary(Function);
+                    if (CanEmit())
+                    {
+                        WriteNativeBotsLog("[BotSDK] class=%s fn=%s owner=%s params=%s",
+                            ClassName.c_str(), FunctionName.c_str(), OwnerName.c_str(),
+                            ParamsText.c_str());
+                    }
+                }
+                Child = Next;
+            }
+
+            if (bModernFields)
+            {
+                const UField* Property = Current->GetChildProperties();
+                for (int32 Guard = 0; Property && Guard < 100000; ++Guard)
+                {
+                    if (!SDK::MemReadable(Property, 0x40))
+                        break;
+
+                    const FName PropertyNameName = Property->FField_GetName();
+                    const std::string PropertyName = SafeSdkName(PropertyNameName);
+                    const uint32 Offset = SDK::ReadPropertyOffset(
+                        GetFromOffset<uint32>(Property, Offsets::Offset_Internal));
+                    const uint32 ElementSize = GetFromOffset<uint32>(Property, Offsets::ElementSize);
+                    const uint64 PropertyFlags = GetFromOffset<uint64>(Property, Offsets::PropertyFlags);
+                    const std::string TypeName = GetBotSdkPropertyTypeLabel(Property, true);
+                    const UField* Next = Property->FField_GetNext();
+
+                    if (CanEmit())
+                    {
+                        WriteNativeBotsLog(
+                            "[BotSDK] prop=%s type=%s class=%s owner=%s offset=0x%X size=%u flags=0x%llx",
+                            PropertyName.c_str(), TypeName.c_str(), ClassName.c_str(),
+                            OwnerName.c_str(), Offset, ElementSize,
+                            (unsigned long long)PropertyFlags);
+                    }
+                    Property = Next;
+                }
+            }
+            else
+            {
+                const UField* Property = Current->GetChildren();
+                for (int32 Guard = 0; Property && Guard < 100000; ++Guard)
+                {
+                    if (!SDK::MemReadable(Property, sizeof(UObject)))
+                        break;
+                    const UClass* PropertyClass = Property->Class;
+                    if (!PropertyClass || !SDK::MemReadable(PropertyClass, sizeof(UClass)))
+                        break;
+                    const UField* Next = Property->GetNext();
+
+                    if ((PropertyClass->GetCastFlags() & 0x80000) == 0)
+                    {
+                        const std::string PropertyName = SafeSdkName(Property->GetName());
+                        const uint32 Offset = SDK::ReadPropertyOffset(
+                            GetFromOffset<uint32>(Property, Offsets::Offset_Internal));
+                        const uint32 ElementSize = GetFromOffset<uint32>(Property, Offsets::ElementSize);
+                        const uint64 PropertyFlags = GetFromOffset<uint64>(Property, Offsets::PropertyFlags);
+                        const std::string TypeName = GetBotSdkPropertyTypeLabel(Property, false);
+
+                        if (CanEmit())
+                        {
+                            WriteNativeBotsLog(
+                                "[BotSDK] prop=%s type=%s class=%s owner=%s offset=0x%X size=%u flags=0x%llx",
+                                PropertyName.c_str(), TypeName.c_str(), ClassName.c_str(),
+                                OwnerName.c_str(), Offset, ElementSize,
+                                (unsigned long long)PropertyFlags);
+                        }
+                    }
+                    Property = Next;
+                }
+            }
+        }
+
+        if (OmittedLines > 0)
+        {
+            WriteNativeBotsLog("[BotSDK] class=%s truncated=%d", ClassName.c_str(), OmittedLines);
+        }
+    }
+
+    bool DumpBotSdkClassGuarded(const UClass* Class, const char* Source,
+        FBotSdkDiscoveryContext& Context) noexcept
+    {
+        __try
+        {
+            DumpBotSdkClassUnsafe(Class, Source, Context);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    void CheckBotSpawnCandidate(UObject* Object, const std::string& ClassName,
+        FBotSdkDiscoveryContext& Context)
+    {
+        if (Context.Candidate.IsValid() || !Object || !IsSaneObject(Object) || !Object->Class)
+            return;
+
+        int32 SuperDepth = 0;
+        for (const UStruct* Current = Object->Class; Current && SuperDepth < 32;
+            Current = Current->GetSuper(), ++SuperDepth)
+        {
+            if (!SDK::MemReadable(Current, sizeof(UStruct)))
+                break;
+
+            const UField* Child = Current->GetChildren();
+            for (int32 Guard = 0; Child && Guard < 100000; ++Guard)
+            {
+                if (!SDK::MemReadable(Child, sizeof(UObject)))
+                    break;
+                const UClass* ChildClass = Child->Class;
+                if (!ChildClass || !SDK::MemReadable(ChildClass, sizeof(UClass)))
+                    break;
+                const UField* Next = Child->GetNext();
+
+                if ((ChildClass->GetCastFlags() & 0x80000) != 0)
+                {
+                    const UFunction* Function = reinterpret_cast<const UFunction*>(Child);
+                    const std::string FunctionName = SafeSdkName(Function->GetName());
+                    if (IsExactBotSpawnFunctionName(FunctionName))
+                    {
+                        Context.Candidate.Object = Object;
+                        Context.Candidate.Function = const_cast<UFunction*>(Function);
+                        Context.Candidate.FunctionName = FunctionName;
+                        Context.Candidate.ClassName = ClassName;
+                        return;
+                    }
+                }
+                Child = Next;
+            }
+        }
+    }
+
+    bool ObjectBelongsToWorld(UObject* Object, UWorld* World, UObject* GameMode, UObject* GameState)
+    {
+        if (!Object || !World)
+            return false;
+        if (Object == World || Object == GameMode || Object == GameState)
+            return true;
+
+        UObject* Current = Object;
+        for (int32 Depth = 0; Depth < 16; ++Depth)
+        {
+            if (!IsSaneObject(Current))
+                break;
+            UObject* Outer = Current->Outer;
+            if (!Outer)
+                break;
+            if (Outer == World || Outer == GameMode || Outer == GameState)
+                return true;
+            if (World->PersistentLevel && Outer == reinterpret_cast<UObject*>(World->PersistentLevel))
+                return true;
+            Current = Outer;
+        }
+        return false;
+    }
+
+    bool DiscoverBotSdkUnsafe(UWorld* World, AFortGameMode* GameMode,
+        AFortGameStateAthena* GameState, UObject* BotManager, FNativeBotsRuntimeState& State)
+    {
+        FBotSdkDiscoveryContext Context;
+
+        if (IsSaneObject(BotManager) && BotManager->Class)
+        {
+            const std::string ClassName = GetSdkClassName(BotManager->Class);
+            const std::string ObjectName = GetSdkObjectName(BotManager);
+            WriteNativeBotsLog("[BotSDK] class=%s source=botmanager object=%s",
+                ClassName.c_str(), ObjectName.c_str());
+            if (!DumpBotSdkClassGuarded(BotManager->Class, "botmanager", Context))
+            {
+                WriteNativeBotsLog("[BotSDK] class=%s dump=failed reason=exception",
+                    ClassName.c_str());
+            }
+            CheckBotSpawnCandidate(BotManager, ClassName, Context);
+        }
+        else
+        {
+            WriteNativeBotsLog("[BotSDK] class=<none> source=botmanager object=<missing>");
+        }
+
+        if (IsSaneObject(reinterpret_cast<UObject*>(GameState)) && GameState->Class)
+        {
+            const std::string ClassName = GetSdkClassName(GameState->Class);
+            const std::string ObjectName = GetSdkObjectName(reinterpret_cast<UObject*>(GameState));
+            WriteNativeBotsLog("[BotSDK] class=%s source=gamestate object=%s", ClassName.c_str(),
+                ObjectName.c_str());
+            if (!DumpBotSdkClassGuarded(GameState->Class, "gamestate", Context))
+            {
+                WriteNativeBotsLog("[BotSDK] class=%s dump=failed reason=exception",
+                    ClassName.c_str());
+            }
+        }
+        else
+        {
+            WriteNativeBotsLog("[BotSDK] class=<none> source=gamestate object=<missing>");
+        }
+
+        const UClass* ClassClass = UClass::StaticClass();
+        const int32 NumObjects = TUObjectArray::Num();
+        if (NumObjects <= 0 || NumObjects > 5000000)
+            return false;
+
+        std::vector<const UClass*> MatchedClasses;
+        for (int32 Index = 0; Index < NumObjects; ++Index)
+        {
+            const FUObjectItem* Item = TUObjectArray::GetItemByIndex(Index);
+            if (!Item || (Item->GetFlags() & 0x20))
+                continue;
+            UObject* Object = const_cast<UObject*>(Item->GetObject());
+            if (!Object || !SDK::MemReadable(Object, sizeof(UObject)) || !Object->Class ||
+                !SDK::MemReadable(Object->Class, sizeof(UClass)))
+            {
+                continue;
+            }
+            if (ClassClass && Object->Class != ClassClass)
+                continue;
+
+            const std::string ClassName = SafeSdkName(Object->Name);
+            if (!IsBotSdkNameMatch(ClassName))
+                continue;
+
+            const UClass* MatchedClass = reinterpret_cast<const UClass*>(Object);
+            if (Context.MatchedClasses.insert(MatchedClass).second)
+            {
+                MatchedClasses.push_back(MatchedClass);
+                WriteNativeBotsLog("[BotSDK] class=%s source=staticclass", ClassName.c_str());
+                if (!DumpBotSdkClassGuarded(MatchedClass, "staticclass", Context))
+                {
+                    WriteNativeBotsLog("[BotSDK] class=%s dump=failed reason=exception",
+                        ClassName.c_str());
+                }
+            }
+        }
+
+        for (int32 Index = 0; Index < NumObjects; ++Index)
+        {
+            const FUObjectItem* Item = TUObjectArray::GetItemByIndex(Index);
+            if (!Item || (Item->GetFlags() & 0x20))
+                continue;
+            UObject* Object = const_cast<UObject*>(Item->GetObject());
+            if (!IsSaneObject(Object) || Object->IsDefaultObject() || !Object->Class)
+                continue;
+            if (ClassClass && Object->Class == ClassClass)
+                continue;
+            if (!Context.MatchedClasses.contains(Object->Class))
+                continue;
+
+            const std::string ObjectName = SafeSdkName(Object->Name);
+            const std::string ClassName = GetSdkClassName(Object->Class);
+            const bool bInWorld = ObjectBelongsToWorld(Object, World,
+                reinterpret_cast<UObject*>(GameMode), reinterpret_cast<UObject*>(GameState));
+
+            if (Context.FoundObjectCount < 80)
+            {
+                WriteNativeBotsLog("[BotSDK] object=%s class=%s in_world=%d",
+                    ObjectName.c_str(), ClassName.c_str(), bInWorld ? 1 : 0);
+                ++Context.FoundObjectCount;
+            }
+            else
+            {
+                ++Context.OmittedObjectCount;
+            }
+
+            // Class was already dumped from its class object; keep the guard in case it was skipped.
+            DumpBotSdkClassGuarded(Object->Class, bInWorld ? "world" : "global", Context);
+            CheckBotSpawnCandidate(Object, ClassName, Context);
+        }
+
+        if (Context.OmittedObjectCount > 0)
+        {
+            WriteNativeBotsLog("[BotSDK] objects truncated=%d limit=80", Context.OmittedObjectCount);
+        }
+        if (Context.SkippedClassCount > 0)
+        {
+            WriteNativeBotsLog("[BotSDK] classes truncated=%d limit=24", Context.SkippedClassCount);
+        }
+
+        if (!Context.Candidate.IsValid() && IsSaneObject(reinterpret_cast<UObject*>(GameState)) &&
+            GameState->Class)
+        {
+            CheckBotSpawnCandidate(reinterpret_cast<UObject*>(GameState),
+                GetSdkClassName(GameState->Class), Context);
+        }
+
+        State.SpawnCandidate = Context.Candidate;
+        if (State.SpawnCandidate.IsValid())
+        {
+            WriteNativeBotsLog("[BotSDK] spawn candidate fn=%s class=%s object=%s",
+                State.SpawnCandidate.FunctionName.c_str(),
+                State.SpawnCandidate.ClassName.c_str(),
+                GetSdkObjectName(State.SpawnCandidate.Object).c_str());
+        }
+        else
+        {
+            WriteNativeBotsLog("[BotSDK] spawn candidate=none");
+        }
+        return true;
+    }
+
+    bool RunBotSdkDiscovery(UWorld* World, AFortGameMode* GameMode,
+        AFortGameStateAthena* GameState, UObject* BotManager,
+        FNativeBotsRuntimeState& State) noexcept
+    {
+        __try
+        {
+            return DiscoverBotSdkUnsafe(World, GameMode, GameState, BotManager, State);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool PrepareBotSpawnParams(const UFunction* Function, UWorld* World, UObject* GameMode,
+        UObject* GameState, UObject* BotManager, std::vector<uint8>& OutBuffer,
+        std::string& OutReason)
+    {
+        OutReason.clear();
+        if (!Function)
+        {
+            OutReason = "function_missing";
+            return false;
+        }
+
+        auto Params = Function->GetParamsNamed();
+        if (Params.Size == 0)
+            return true;
+        if (Params.Size > 0x400 || Params.NameOffsetMap.size() > 32)
+        {
+            OutReason = "params_too_large";
+            return false;
+        }
+
+        OutBuffer.assign(Params.Size, 0);
+        constexpr uint64 CPF_Parm = 0x80;
+        constexpr uint64 CPF_OutParm = 0x100;
+        constexpr uint64 CPF_ReturnParm = 0x400;
+        constexpr uint64 CPF_ReferenceParm = 0x8000000;
+
+        for (const auto& Param : Params.NameOffsetMap)
+        {
+            if (!(Param.PropertyFlags & CPF_Parm))
+                continue;
+            if (Param.PropertyFlags & CPF_ReturnParm)
+                continue;
+            if ((Param.PropertyFlags & CPF_OutParm) && !(Param.PropertyFlags & CPF_ReferenceParm))
+                continue;
+            if (Param.Offset > Params.Size || Param.ElementSize > Params.Size - Param.Offset)
+            {
+                OutReason = "bad_param_layout";
+                return false;
+            }
+
+            std::string Name = Param.Name.c_str();
+            if (Name.size() > 48)
+                Name.resize(48);
+            std::string Lower = Name;
+            for (char& Character : Lower)
+                Character = static_cast<char>(std::tolower(static_cast<unsigned char>(Character)));
+
+            const bool bCountName = Lower.find("count") != std::string::npos ||
+                Lower.find("num") != std::string::npos ||
+                Lower.find("amount") != std::string::npos ||
+                Lower.find("number") != std::string::npos;
+
+            if (bCountName && (Param.ElementSize == 1 || Param.ElementSize == 4 ||
+                Param.ElementSize == 8))
+            {
+                int64 Value = 1;
+                std::memcpy(OutBuffer.data() + Param.Offset, &Value,
+                    static_cast<size_t>(Param.ElementSize));
+                continue;
+            }
+
+            if (Param.ElementSize == sizeof(void*))
+            {
+                void* Value = nullptr;
+                if (Lower.find("gamestate") != std::string::npos)
+                    Value = GameState;
+                else if (Lower.find("gamemode") != std::string::npos)
+                    Value = GameMode;
+                else if (Lower.find("botmanager") != std::string::npos || Lower == "manager" ||
+                    Lower.find("serverbot") != std::string::npos)
+                    Value = BotManager;
+                else if (Lower.find("world") != std::string::npos)
+                    Value = World;
+                else
+                {
+                    OutReason = "unknown_pointer_param:" + Name;
+                    return false;
+                }
+                std::memcpy(OutBuffer.data() + Param.Offset, &Value, sizeof(void*));
+                continue;
+            }
+
+            if (Param.ElementSize == 1)
+            {
+                uint8 Value = 0;
+                if (!Lower.empty() && Lower[0] == 'b' &&
+                    (Lower.find("enable") != std::string::npos ||
+                        Lower.find("spawn") != std::string::npos ||
+                        Lower.find("force") != std::string::npos ||
+                        Lower.find("async") != std::string::npos))
+                {
+                    Value = 1;
+                }
+                OutBuffer[Param.Offset] = Value;
+                continue;
+            }
+
+            if (Param.ElementSize == 4)
+            {
+                int32 Value = 0;
+                if (Lower.find("team") != std::string::npos)
+                    Value = 0;
+                std::memcpy(OutBuffer.data() + Param.Offset, &Value, sizeof(Value));
+                continue;
+            }
+
+            if (Param.ElementSize == 8)
+            {
+                int64 Value = 0;
+                std::memcpy(OutBuffer.data() + Param.Offset, &Value, sizeof(Value));
+                continue;
+            }
+
+            OutReason = "unsupported_param:" + Name;
+            return false;
+        }
+
+        return true;
+    }
+
+    bool InvokeBotSpawnUnsafe(UObject* Object, UFunction* Function, void* Params)
+    {
+        Object->ProcessEvent(Function, Params);
+        return true;
+    }
+
+    bool InvokeBotSpawnGuarded(UObject* Object, UFunction* Function, void* Params) noexcept
+    {
+        __try
+        {
+            return InvokeBotSpawnUnsafe(Object, Function, Params);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    void RunBotSdkSpawnAttempt(UWorld* World, UObject* GameMode, UObject* GameState,
+        UObject* BotManager, FNativeBotsRuntimeState& State)
+    {
+        FBotSdkSpawnCandidate Candidate = State.SpawnCandidate;
+        if (!Candidate.IsValid() || !IsSaneObject(Candidate.Object) ||
+            !IsSaneObject(reinterpret_cast<UObject*>(Candidate.Function)))
+        {
+            WriteNativeBotsLog("[BotSDK] try fn=none result=failed reason=no_matching_function");
+            return;
+        }
+
+        std::vector<uint8> ParamsBuffer;
+        std::string Reason;
+        if (!PrepareBotSpawnParams(Candidate.Function, World, GameMode, GameState, BotManager,
+                ParamsBuffer, Reason))
+        {
+            WriteNativeBotsLog("[BotSDK] try fn=%s result=failed reason=%s",
+                Candidate.FunctionName.c_str(), Reason.c_str());
+            return;
+        }
+
+        const bool bSucceeded = InvokeBotSpawnGuarded(Candidate.Object, Candidate.Function,
+            ParamsBuffer.empty() ? nullptr : ParamsBuffer.data());
+        if (bSucceeded)
+        {
+            WriteNativeBotsLog("[BotSDK] try fn=%s result=ok", Candidate.FunctionName.c_str());
+        }
+        else
+        {
+            WriteNativeBotsLog("[BotSDK] try fn=%s result=failed reason=exception",
+                Candidate.FunctionName.c_str());
+        }
     }
 
     void NativeBotsTickUnsafe()
@@ -9123,9 +9898,29 @@ namespace
         else if (!BotManager->GetFunction("SpawnBot"))
             Reason = "spawnbot_function_missing";
 
-        // Do not call the native spawn path here. Magnesium's SDK has no
-        // UAthenaAISystem, UAthenaAISpawner, population tracker or Phoebe
-        // service wrappers, so a safe native request cannot be made yet.
+        const bool bVerbose = FConfiguration::bVerboseDiag.load(std::memory_order_acquire);
+        if (bVerbose)
+        {
+            if (!GNativeBotsState.bDiscoveryDone)
+            {
+                GNativeBotsState.bDiscoveryDone = true;
+                GNativeBotsState.SpawnCandidate.Reset();
+                if (!RunBotSdkDiscovery(World, GameMode, GameState, BotManager,
+                        GNativeBotsState))
+                {
+                    GNativeBotsState.SpawnCandidate.Reset();
+                    WriteNativeBotsLog("[BotSDK] discovery failed reason=exception");
+                }
+            }
+            if (!GNativeBotsState.bSpawnAttemptDone)
+            {
+                GNativeBotsState.bSpawnAttemptDone = true;
+                RunBotSdkSpawnAttempt(World, reinterpret_cast<UObject*>(GameMode),
+                    reinterpret_cast<UObject*>(GameState), BotManager, GNativeBotsState);
+            }
+        }
+
+        // Analysis round: one reflected spawn attempt at most; status stays unavailable.
         NativeBots::GStatus.store(static_cast<int>(NativeBots::EStatus::Unavailable),
             std::memory_order_release);
         NativeBots::GAlive.store(CountNativeAliveBots(GameMode, GameState),
@@ -9134,7 +9929,7 @@ namespace
         NativeBots::GSpawned.store(0, std::memory_order_release);
         NativeBots::GFailed.store(0, std::memory_order_release);
 
-        if (!FConfiguration::bVerboseDiag.load(std::memory_order_acquire))
+        if (!bVerbose)
         {
             GNativeBotsState.LastStateLogMs = 0;
             GNativeBotsState.LoggedUnavailableReason.clear();
