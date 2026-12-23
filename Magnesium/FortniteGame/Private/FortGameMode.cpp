@@ -10786,6 +10786,102 @@ namespace
         constexpr uint64 CPF_ReturnParm = 0x400;
         constexpr uint64 CPF_ReferenceParm = 0x8000000;
 
+        // R12: 28.30-CL-31511038 dump confirms this exact parameter list:
+        // int32 RequestSpawn(UFortAthenaAISpawnerDataComponentList* AISpawnerComponentList,
+        //     FTransform& SpawnTransform, bool bUrgentRequest)
+        // Match names and sizes exactly; reject any other layout.
+        const std::string FunctionName = LowerAscii(SafeSdkName(Function->GetName()));
+        if (FunctionName == "requestspawn")
+        {
+            bool bSeenList = false;
+            bool bSeenTransform = false;
+            bool bSeenUrgent = false;
+            for (const auto& Param : Params.NameOffsetMap)
+            {
+                if (!(Param.PropertyFlags & CPF_Parm))
+                    continue;
+                if (Param.Offset > Params.Size || Param.ElementSize > Params.Size - Param.Offset)
+                {
+                    OutReason = "bad_param_layout";
+                    return false;
+                }
+                if (Param.PropertyFlags & CPF_ReturnParm)
+                {
+                    if (Param.ElementSize != 4)
+                    {
+                        OutReason = "requestspawn_bad_return";
+                        return false;
+                    }
+                    OutReturn.bFound = true;
+                    OutReturn.Offset = Param.Offset;
+                    OutReturn.Size = Param.ElementSize;
+                    OutReturn.Flags = Param.PropertyFlags;
+                    continue;
+                }
+
+                const std::string Name = Param.Name.c_str();
+                const std::string Lower = LowerAscii(Name);
+                uint8* Dest = OutBuffer.data() + Param.Offset;
+                if (Lower == "aispawnercomponentlist")
+                {
+                    if (Param.ElementSize != sizeof(void*) || bSeenList)
+                    {
+                        OutReason = "requestspawn_bad_param:" + Name;
+                        return false;
+                    }
+                    if (!Context.ComponentList)
+                    {
+                        OutReason = "component_list_missing";
+                        return false;
+                    }
+                    void* Value = Context.ComponentList;
+                    std::memcpy(Dest, &Value, sizeof(void*));
+                    bSeenList = true;
+                }
+                else if (Lower == "spawntransform")
+                {
+                    if (Param.ElementSize != 0x60 || bSeenTransform)
+                    {
+                        OutReason = "requestspawn_bad_param:" + Name;
+                        return false;
+                    }
+                    if (!WriteTransformParam(Dest, Param.ElementSize, Context.SpawnLocation,
+                            Context.SpawnRotation))
+                    {
+                        OutReason = "transform_write_failed:" + Name;
+                        return false;
+                    }
+                    bSeenTransform = true;
+                }
+                else if (Lower == "burgentrequest")
+                {
+                    if (Param.ElementSize != 1 || bSeenUrgent)
+                    {
+                        OutReason = "requestspawn_bad_param:" + Name;
+                        return false;
+                    }
+                    *Dest = 1;
+                    bSeenUrgent = true;
+                }
+                else
+                {
+                    OutReason = "requestspawn_unexpected_param:" + Name;
+                    return false;
+                }
+            }
+            if (!OutReturn.bFound)
+            {
+                OutReason = "requestspawn_bad_return";
+                return false;
+            }
+            if (!bSeenList || !bSeenTransform || !bSeenUrgent)
+            {
+                OutReason = "requestspawn_missing_param";
+                return false;
+            }
+            return true;
+        }
+
         for (const auto& Param : Params.NameOffsetMap)
         {
             if (!(Param.PropertyFlags & CPF_Parm))

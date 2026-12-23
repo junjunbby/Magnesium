@@ -6,7 +6,9 @@
 //   property names and method use.
 // - Ralzify/Magnesium + plooshi/Erbium: existing UFortServerBotManagerAthena wrapper.
 // - Public 21.00 and newer Dumper-7 dumps: property types, sizes and hierarchy.
-// No public 28.30 offset dump exists, so no numeric offset is hardcoded here.
+// - R12: Public 28.30-CL-31511038 Dumper-7 SDK dump
+//   (LuluProGameHacker1337/Fortnite-SDK, commit afa0e8f, dump dated 2024-02-22).
+//   Exact evidence and trust levels are in SDK_28.30_SOURCES.md.
 // DEFINE_PROP/DEFINE_FUNC resolve everything by name at runtime. Unconfirmed
 // fields are omitted and named in comments; layout checks are in FortGameMode.cpp.
 
@@ -88,8 +90,9 @@ namespace SDK
 
         // CanStartBrain: Velora locates the byte via a code pattern, not by property
         // name -> property name unconfirmed, omitted.
-        // SpawnBot/AssignTeam signatures are not fully confirmed for 28.30; keep typed
-        // wrappers minimal and expose raw UFunction lookup for R8 parameter buffers.
+        // R12: UFortServerBotManagerAthena is not present in the public 28.30 SDK
+        // dump, and no 28.30 source confirms SpawnBot or its parameter list. Keep
+        // the raw UFunction lookup and the runtime-validated parameter buffer.
         DEFINE_FUNC(SpawnBot, AActor*);
         DEFINE_FUNC(AssignTeam, void);
         DEFINE_FUNC(SetBotBrainActivationTimer, void);
@@ -104,10 +107,11 @@ namespace SDK
     public:
         UCLASS_COMMON_MEMBERS(UAthenaAISpawner);
 
-        // Velora uses two RequestSpawn forms (component list/class + transform + callback);
-        // the newer dump has (component list, transform, bool, int32). Only the request
-        // entry point is wrapped. No fields are confirmed for the target build, so none
-        // are declared (delegate fields in the newer dump are not 28.30-confirmed).
+        // R12: The 28.30 SDK dump confirms UAthenaAISpawner : UAISubsystem with
+        // int32 RequestSpawn(UFortAthenaAISpawnerDataComponentList* AISpawnerComponentList,
+        // FTransform& SpawnTransform, bool bUrgentRequest). There is no ForcedRequestID
+        // parameter in 28.30. The parameter buffer matches these names and sizes exactly.
+        // The dump shows only delegate padding fields; no other fields are declared.
         DEFINE_FUNC(RequestSpawn, int32);
     };
 
@@ -150,9 +154,9 @@ namespace SDK
 
     namespace BotSdkLayout
     {
-        // ExpectedOffset is 0 because no public 28.30 offset dump exists. The runtime
-        // check validates the resolved property size, alignment and class bounds.
-        // A non-zero ExpectedOffset is checked as soon as a 28.30 dump confirms it.
+        // R12: ExpectedOffset values are taken from the public 28.30-CL-31511038
+        // dump where the property exists there. A value of 0 means no 28.30 evidence;
+        // the runtime check then validates size, alignment and class bounds only.
         struct FFieldAssertion
         {
             const char* ClassName;
@@ -165,7 +169,8 @@ namespace SDK
 
         inline constexpr FFieldAssertion GFields[] =
         {
-            // UFortServerBotManagerAthena (Velora property names; sizes from type/dumps).
+            // UFortServerBotManagerAthena: class is absent from the 28.30 dump, so no
+            // expected offsets are set here (runtime check only).
             { "UFortServerBotManagerAthena", "CachedGameState", 0, 0x8, 8, false },
             { "UFortServerBotManagerAthena", "CachedGameMode", 0, 0x8, 8, false },
             { "UFortServerBotManagerAthena", "CachedBotMutator", 0, 0x8, 8, true },
@@ -176,28 +181,33 @@ namespace SDK
             { "UFortServerBotManagerAthena", "OnNoAIAlive", 0, 0x10, 8, true },
             { "UFortServerBotManagerAthena", "OnBotController", 0, 0x10, 8, true },
 
-            // UAthenaAISystem / UFortAISystem.
-            { "UAthenaAISystem", "PerceptionManager", 0, 0x8, 8, false },
-            { "UAthenaAISystem", "AIPopulationTracker", 0, 0x8, 8, false },
+            // UAthenaAISystem / UFortAISystem (28.30 dump). PlayerBotManager is not
+            // present in the 28.30 dump, so it stays runtime-only.
+            { "UAthenaAISystem", "PerceptionManager", 0x218, 0x8, 8, false },
+            { "UAthenaAISystem", "AIPopulationTracker", 0x228, 0x8, 8, false },
             { "UAthenaAISystem", "PlayerBotManager", 0, 0x8, 8, false },
-            { "UFortAISystem", "AISpawner", 0, 0x8, 8, false },
+            { "UFortAISystem", "AISpawner", 0x208, 0x8, 8, false },
 
-            // AFortAthenaAIBotController base fields and bot/team path.
-            { "AFortAthenaAIBotController", "PlayerState", 0, 0x8, 8, false },
-            { "AFortAthenaAIBotController", "Pawn", 0, 0x8, 8, false },
-            { "AFortAthenaAIBotController", "PlayerBotPawn", 0, 0x8, 8, false },
-            { "AFortAthenaAIBotController", "bIsAnAthenaGameParticipant", 0, 0x1, 1, false },
-            { "AFortAthenaAIBotController", "OnTeamSetDelegate", 0, 0x10, 8, true },
+            // AFortAthenaAIBotController base fields and bot/team path (28.30 dump).
+            // PlayerState/Pawn are inherited from AController; CachedBotManager is not
+            // present in the 28.30 dump, so it stays runtime-only.
+            { "AFortAthenaAIBotController", "PlayerState", 0x298, 0x8, 8, false },
+            { "AFortAthenaAIBotController", "Pawn", 0x2d0, 0x8, 8, false },
+            { "AFortAthenaAIBotController", "PlayerBotPawn", 0x888, 0x8, 8, false },
+            { "AFortAthenaAIBotController", "bIsAnAthenaGameParticipant", 0x591, 0x1, 1, false },
+            { "AFortAthenaAIBotController", "OnTeamSetDelegate", 0x408, 0x10, 8, true },
             { "AFortAthenaAIBotController", "CachedBotManager", 0, 0x8, 8, true },
-            { "AFortAthenaAIBotController", "CachedAIServicePlayerBots", 0, 0x8, 8, true },
+            { "AFortAthenaAIBotController", "CachedAIServicePlayerBots", 0x890, 0x8, 8, true },
 
-            // Team / bIsABot path through the player state.
-            { "AFortPlayerStateAthena", "TeamIndex", 0, 0x1, 1, false },
-            { "AFortPlayerStateAthena", "SquadId", 0, 0x1, 1, false },
-            { "AFortPlayerStateAthena", "bIsABot", 0, 0x1, 1, false },
+            // Team / bIsABot path through the player state (28.30 dump).
+            // PlayerNamePrivate and bIsABot are inherited from APlayerState.
+            { "AFortPlayerStateAthena", "TeamIndex", 0x10f1, 0x1, 1, false },
+            { "AFortPlayerStateAthena", "SquadId", 0x125c, 0x1, 1, false },
+            { "AFortPlayerStateAthena", "bIsABot", 0x29a, 0x1, 1, false },
+            { "AFortPlayerStateAthena", "PlayerNamePrivate", 0x328, 0x10, 8, false },
 
-            // World -> AISystem -> AISpawner chain used by R8.
-            { "UWorld", "AISystem", 0, 0x8, 8, false },
+            // World -> AISystem -> AISpawner chain used by R8 (28.30 dump).
+            { "UWorld", "AISystem", 0x160, 0x8, 8, false },
         };
 
         inline constexpr int32 GFieldCount =
