@@ -1,0 +1,53 @@
+name: Build Release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Build Release x64
+        shell: cmd
+        run: msbuild Magnesium\Magnesium.sln /p:Configuration=Release /p:Platform=x64 /m /v:m
+
+      - name: Collect Magnesium.dll
+        shell: pwsh
+        run: |
+          $dll = Get-ChildItem -Path . -Recurse -Filter Magnesium.dll |
+            Where-Object { $_.FullName -notmatch '\\obj\\' } |
+            Select-Object -First 1
+          if (-not $dll) { throw "Magnesium.dll not found" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -Path $dll.FullName -Destination dist\Magnesium.dll -Force
+          Write-Host "Collected $($dll.FullName)"
+
+      - name: Publish test-build release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: test-build
+          name: test-build
+          prerelease: true
+          overwrite_files: true
+          files: dist/Magnesium.dll
+
+      - name: Publish latest-build release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest-build
+          name: latest-build
+          prerelease: false
+          make_latest: true
+          overwrite_files: true
+          files: dist/Magnesium.dll
