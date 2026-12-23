@@ -9140,12 +9140,407 @@ namespace
         DiagLog::WriteLine("%s", Line);
     }
 
+    // R9: compact bot SDK report written next to Magnesium.dll.
+    struct FBotReportState
+    {
+        bool bActive = false;
+        bool bEndFlushed = false;
+        UWorld* World = nullptr;
+        UObject* GameState = nullptr;
+        std::vector<std::string> HeaderLines;
+        std::string LayoutSummary;
+        std::vector<std::string> LayoutMismatches;
+        std::vector<std::string> ClassLines;
+        std::vector<std::string> PathLines;
+        std::vector<std::string> IdentityLines;
+        std::string LastTickLine = "none";
+        int MaxAlive = 0;
+        int MaxSpawned = 0;
+        std::string StatusLine = "status=unknown";
+    };
+
+    FBotReportState GBotReportState;
+
+    std::string BotReportSanitize(const std::string& Value, size_t MaxLength = 190)
+    {
+        std::string Out;
+        Out.reserve((std::min)(Value.size(), MaxLength));
+        for (unsigned char Character : Value)
+        {
+            if (Out.size() >= MaxLength)
+                break;
+            if (Character == '\r' || Character == '\n' || Character == '\t')
+                Character = ' ';
+            if (Character < 0x20 || Character > 0x7e)
+                Character = '?';
+            Out.push_back(static_cast<char>(Character));
+        }
+        return Out;
+    }
+
+    std::string BotReportFName(const FName& Name)
+    {
+        std::string Result = Name.ToSDKString().c_str();
+        if (Result.size() > 128)
+            Result.resize(128);
+        return BotReportSanitize(Result, 128);
+    }
+
+    std::string BotReportWideToAscii(const wchar_t* Text)
+    {
+        std::string Out;
+        if (!Text)
+            return "unknown";
+        for (size_t Index = 0; Text[Index] && Out.size() < 170; ++Index)
+        {
+            const unsigned int Character = static_cast<unsigned int>(Text[Index]);
+            Out.push_back(Character >= 0x20 && Character <= 0x7e
+                ? static_cast<char>(Character) : '?');
+        }
+        return BotReportSanitize(Out, 170);
+    }
+
+    std::string BotReportBuildHash()
+    {
+        static bool bComputed = false;
+        static std::string Cached = "unknown";
+        if (bComputed)
+            return Cached;
+        bComputed = true;
+
+        HMODULE Module = nullptr;
+        wchar_t Buffer[MAX_PATH]{};
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                reinterpret_cast<LPCWSTR>(reinterpret_cast<uintptr_t>(&BotReportBuildHash)),
+                &Module) || !Module)
+            return Cached;
+        const DWORD Length = GetModuleFileNameW(Module, Buffer, MAX_PATH);
+        if (Length == 0 || Length >= MAX_PATH)
+            return Cached;
+
+        FILE* File = nullptr;
+        if (_wfopen_s(&File, Buffer, L"rb") != 0 || !File)
+            return Cached;
+        unsigned long long Hash = 14695981039346656037ULL;
+        unsigned char Chunk[65536];
+        size_t Read = 0;
+        while ((Read = std::fread(Chunk, 1, sizeof(Chunk), File)) > 0)
+        {
+            for (size_t Index = 0; Index < Read; ++Index)
+            {
+                Hash ^= static_cast<unsigned long long>(Chunk[Index]);
+                Hash *= 1099511628211ULL;
+            }
+        }
+        std::fclose(File);
+        char Out[32]{};
+        std::snprintf(Out, sizeof(Out), "%016llX", Hash);
+        Cached = Out;
+        return Cached;
+    }
+
+    std::wstring BotReportWidePath()
+    {
+        const std::wstring Directory = DiagLog::ModuleDirectory();
+        if (Directory.empty())
+            return L"Magnesium_BotSDK.txt";
+        return Directory + L"\\Magnesium_BotSDK.txt";
+    }
+
+    void BotReportWriteFile()
+    {
+        if (!GBotReportState.bActive)
+            return;
+        if (!FConfiguration::bPlayerBots.load(std::memory_order_acquire) ||
+            !FConfiguration::bVerboseDiag.load(std::memory_order_acquire))
+            return;
+
+        std::string Text;
+        Text.reserve(8192);
+        auto Append = [&Text](const std::string& Line)
+        {
+            Text += BotReportSanitize(Line, 190);
+            Text += '\n';
+        };
+        for (const std::string& Line : GBotReportState.HeaderLines)
+            Append(Line);
+
+        Append("[layout check]");
+        Append("summary: " + (GBotReportState.LayoutSummary.empty()
+            ? std::string("none") : GBotReportState.LayoutSummary));
+        if (GBotReportState.LayoutMismatches.empty())
+            Append("mismatch: none");
+        else
+            for (const std::string& Line : GBotReportState.LayoutMismatches)
+                Append("mismatch: " + Line);
+
+        Append("[classes]");
+        if (GBotReportState.ClassLines.empty())
+            Append("none");
+        else
+            for (const std::string& Line : GBotReportState.ClassLines)
+                Append(Line);
+
+        Append("[paths]");
+        if (GBotReportState.PathLines.empty())
+            Append("none");
+        else
+            for (const std::string& Line : GBotReportState.PathLines)
+                Append(Line);
+
+        Append("[counters]");
+        Append("last_tick: " + GBotReportState.LastTickLine);
+        Append("max_alive: " + std::to_string(GBotReportState.MaxAlive));
+        Append("max_spawned: " + std::to_string(GBotReportState.MaxSpawned));
+        Append(GBotReportState.StatusLine);
+
+        Append("[identity]");
+        if (GBotReportState.IdentityLines.empty())
+            Append("none");
+        else
+            for (const std::string& Line : GBotReportState.IdentityLines)
+                Append(Line);
+
+        const std::wstring Target = BotReportWidePath();
+        const std::wstring Temp = Target + L".tmp";
+        FILE* File = nullptr;
+        if (_wfopen_s(&File, Temp.c_str(), L"wb") != 0 || !File)
+            return;
+        const size_t Written = std::fwrite(Text.data(), 1, Text.size(), File);
+        std::fflush(File);
+        std::fclose(File);
+        if (Written != Text.size() ||
+            !MoveFileExW(Temp.c_str(), Target.c_str(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        {
+            DeleteFileW(Temp.c_str());
+        }
+    }
+
+    void BotReportFlush()
+    {
+        if (!GBotReportState.bActive)
+            return;
+        if (!FConfiguration::bPlayerBots.load(std::memory_order_acquire) ||
+            !FConfiguration::bVerboseDiag.load(std::memory_order_acquire))
+            return;
+        BotReportWriteFile();
+    }
+
+    void BotReportResetForMatch()
+    {
+        GBotReportState.bActive = false;
+        GBotReportState.bEndFlushed = false;
+        GBotReportState.World = nullptr;
+        GBotReportState.GameState = nullptr;
+        GBotReportState.HeaderLines.clear();
+        GBotReportState.ClassLines.clear();
+        GBotReportState.PathLines.clear();
+        GBotReportState.IdentityLines.clear();
+        GBotReportState.LastTickLine = "none";
+        GBotReportState.MaxAlive = 0;
+        GBotReportState.MaxSpawned = 0;
+        GBotReportState.StatusLine = "status=unknown";
+    }
+
+    bool BotReportIsTerminal(AFortGameMode* GameMode, AFortGameStateAthena* GameState);
+
+    void BotReportEnsure(UWorld* World, AFortGameMode* GameMode,
+        AFortGameStateAthena* GameState)
+    {
+        if (!World || !GameMode || !GameState)
+            return;
+        if (!FConfiguration::bPlayerBots.load(std::memory_order_acquire) ||
+            !FConfiguration::bVerboseDiag.load(std::memory_order_acquire))
+            return;
+        if (GBotReportState.bActive && GBotReportState.World == World &&
+            GBotReportState.GameState == reinterpret_cast<UObject*>(GameState))
+        {
+            if (!GBotReportState.bEndFlushed || BotReportIsTerminal(GameMode, GameState))
+                return;
+            BotReportResetForMatch();
+        }
+        if (GBotReportState.bActive)
+            BotReportResetForMatch();
+
+        GBotReportState.bActive = true;
+        GBotReportState.bEndFlushed = false;
+        GBotReportState.World = World;
+        GBotReportState.GameState = reinterpret_cast<UObject*>(GameState);
+
+        SYSTEMTIME Now{};
+        GetLocalTime(&Now);
+        char Date[64]{};
+        std::snprintf(Date, sizeof(Date), "%04u-%02u-%02u %02u:%02u:%02u",
+            Now.wYear, Now.wMonth, Now.wDay, Now.wHour, Now.wMinute, Now.wSecond);
+        char Version[32]{};
+        std::snprintf(Version, sizeof(Version), "%.2f", VersionInfo.FortniteVersion);
+
+        std::string Playlist = "unknown";
+        const UFortPlaylistAthena* ActivePlaylist = AFortGameMode::GetActivePlaylist(GameState);
+        if (ActivePlaylist && IsSaneObject(const_cast<UFortPlaylistAthena*>(ActivePlaylist)))
+        {
+            const std::string PlaylistName = BotReportFName(ActivePlaylist->Name);
+            if (!PlaylistName.empty())
+                Playlist = PlaylistName;
+        }
+        if (Playlist == "unknown" && FConfiguration::Playlist)
+            Playlist = BotReportWideToAscii(FConfiguration::Playlist);
+
+        const int Phase = GameState->HasGamePhase()
+            ? static_cast<int>(GameState->GamePhase) : -1;
+        const int Step = GameState->HasGamePhaseStep()
+            ? static_cast<int>(GameState->GamePhaseStep) : -1;
+        const std::string MatchState = GameMode->HasMatchState()
+            ? BotReportFName(GameMode->MatchState) : std::string("unknown");
+        char PhaseLine[192]{};
+        std::snprintf(PhaseLine, sizeof(PhaseLine), "phase_at_start=%d step=%d match_state=%s",
+            Phase, Step, MatchState.c_str());
+
+        auto& Header = GBotReportState.HeaderLines;
+        Header.push_back("Magnesium BotSDK Report");
+        Header.push_back(std::string("date=") + Date);
+        Header.push_back("build_hash=" + BotReportBuildHash());
+        Header.push_back(std::string("version=") + Version);
+        Header.push_back("map=" + BotReportFName(World->Name));
+        Header.push_back("playlist=" + Playlist);
+        Header.push_back("bot_count=" + std::to_string(
+            FConfiguration::BotCount.load(std::memory_order_acquire)));
+        Header.push_back(PhaseLine);
+        BotReportWriteFile();
+    }
+
+    void BotReportSetLayoutSummary(const char* Summary)
+    {
+        GBotReportState.LayoutSummary = BotReportSanitize(Summary ? Summary : "", 190);
+        BotReportFlush();
+    }
+
+    void BotReportAddLayoutMismatch(const char* Line)
+    {
+        GBotReportState.LayoutMismatches.push_back(
+            BotReportSanitize(Line ? Line : "", 170));
+        BotReportFlush();
+    }
+
+    void BotReportAddClassHeader(const std::string& ClassName, const char* Source,
+        const std::string& SuperName)
+    {
+        GBotReportState.ClassLines.push_back(BotReportSanitize(
+            "class=" + ClassName + " source=" + (Source ? Source : "unknown") +
+            " super=" + SuperName, 185));
+    }
+
+    void BotReportAddClassFunction(const std::string& FunctionName,
+        const std::string& OwnerName, const std::string& ParamsText)
+    {
+        auto& Lines = GBotReportState.ClassLines;
+        Lines.push_back(BotReportSanitize(
+            "  fn=" + FunctionName + " owner=" + OwnerName, 185));
+        const std::string Params = ParamsText.empty() ? std::string("none") : ParamsText;
+        size_t Position = 0;
+        bool bFirst = true;
+        while (Position < Params.size())
+        {
+            const size_t Count = (std::min)(static_cast<size_t>(160), Params.size() - Position);
+            std::string Line = bFirst ? "    params=" : "    params+=";
+            Line.append(Params, Position, Count);
+            Lines.push_back(BotReportSanitize(Line, 190));
+            Position += Count;
+            bFirst = false;
+        }
+    }
+
+    void BotReportAddClassProperty(const std::string& PropertyName,
+        const std::string& TypeName, uint32 Offset, uint32 ElementSize,
+        const std::string& OwnerName)
+    {
+        char Buffer[320]{};
+        std::snprintf(Buffer, sizeof(Buffer),
+            "  prop=%s offset=0x%X size=%u type=%s owner=%s",
+            BotReportSanitize(PropertyName, 64).c_str(), Offset, ElementSize,
+            BotReportSanitize(TypeName, 40).c_str(),
+            BotReportSanitize(OwnerName, 32).c_str());
+        GBotReportState.ClassLines.push_back(BotReportSanitize(Buffer, 185));
+    }
+
+    void BotReportAddPath(const std::string& Line)
+    {
+        GBotReportState.PathLines.push_back(BotReportSanitize(Line, 185));
+        BotReportFlush();
+    }
+
+    void BotReportAddIdentity(const std::string& Line)
+    {
+        GBotReportState.IdentityLines.push_back(BotReportSanitize(Line, 185));
+        BotReportFlush();
+    }
+
+    void BotReportUpdateCounters(int Alive, int Requested, int Spawned, int Failed,
+        int Streak, const char* StatusText, bool bFlush)
+    {
+        if (!GBotReportState.bActive)
+            return;
+        GBotReportState.MaxAlive = (std::max)(GBotReportState.MaxAlive, Alive);
+        GBotReportState.MaxSpawned = (std::max)(GBotReportState.MaxSpawned, Spawned);
+        char Buffer[256]{};
+        std::snprintf(Buffer, sizeof(Buffer),
+            "[Bots] tick alive=%d requested=%d spawned=%d failed=%d streak=%d",
+            Alive, Requested, Spawned, Failed, Streak);
+        GBotReportState.LastTickLine = BotReportSanitize(Buffer, 185);
+        GBotReportState.StatusLine = BotReportSanitize(
+            std::string("status=") + (StatusText ? StatusText : "unknown"), 185);
+        if (bFlush)
+            BotReportFlush();
+    }
+
+    void BotReportSetUnavailable(const char* Reason)
+    {
+        if (!GBotReportState.bActive)
+            return;
+        GBotReportState.StatusLine = BotReportSanitize(
+            std::string("status=unavailable reason=") + (Reason ? Reason : "unknown"), 185);
+        BotReportFlush();
+    }
+
+    bool BotReportIsTerminal(AFortGameMode* GameMode, AFortGameStateAthena* GameState)
+    {
+        if (GameMode && GameMode->HasMatchState() &&
+            BotReportFName(GameMode->MatchState) == "WaitingPostMatch")
+            return true;
+        if (GameState)
+        {
+            if (GameState->HasGamePhase() &&
+                GameState->GamePhase == static_cast<uint8>(EAthenaGamePhase::EndGame))
+                return true;
+            if (GameState->HasGamePhaseStep() &&
+                GameState->GamePhaseStep == static_cast<uint8>(EAthenaGamePhaseStep::EndGame))
+                return true;
+        }
+        return false;
+    }
+
+    void BotReportObserveMatchEnd(AFortGameMode* GameMode, AFortGameStateAthena* GameState)
+    {
+        if (!GBotReportState.bActive || GBotReportState.bEndFlushed)
+            return;
+        if (!BotReportIsTerminal(GameMode, GameState))
+            return;
+        GBotReportState.bEndFlushed = true;
+        BotReportFlush();
+    }
+
     void LogBotSdkLayoutMismatch(const char* ClassName, const char* FieldName,
         uint32 Expected, uint32 Real)
     {
-        WriteNativeBotsEventLog("[BotSDK] layout mismatch class=%s field=%s expected=0x%X real=0x%X",
+        char Line[256]{};
+        std::snprintf(Line, sizeof(Line),
+            "[BotSDK] layout mismatch class=%s field=%s expected=0x%X real=0x%X",
             ClassName ? ClassName : "<none>", FieldName ? FieldName : "<none>",
             Expected, Real);
+        WriteNativeBotsEventLog("%s", Line);
+        BotReportAddLayoutMismatch(Line);
     }
 
     bool ValidateBotSdkLayoutUnsafe(FBotSdkLayoutState& OutState)
@@ -9261,11 +9656,14 @@ namespace
                 MarkClassFailed(Rule.ClassName);
         }
 
-        WriteNativeBotsEventLog(
+        char Summary[256]{};
+        std::snprintf(Summary, sizeof(Summary),
             "[BotSDK] layout check manager=%d system=%d spawner=%d controller=%d playerstate=%d world_ai=%d",
             OutState.bManagerOk ? 1 : 0, OutState.bSystemOk ? 1 : 0,
             OutState.bSpawnerOk ? 1 : 0, OutState.bControllerOk ? 1 : 0,
             OutState.bPlayerStateOk ? 1 : 0, OutState.bWorldAISystemOk ? 1 : 0);
+        WriteNativeBotsEventLog("%s", Summary);
+        BotReportSetLayoutSummary(Summary);
         return OutState.bManagerOk && OutState.bSystemOk && OutState.bSpawnerOk &&
             OutState.bControllerOk && OutState.bPlayerStateOk && OutState.bWorldAISystemOk;
     }
@@ -9526,6 +9924,7 @@ namespace
         const std::string SuperName = Super ? GetSdkObjectName(reinterpret_cast<const UObject*>(Super)) : std::string();
         WriteNativeBotsLog("[BotSDK] class=%s source=%s super=%s", ClassName.c_str(),
             Source ? Source : "unknown", SuperName.c_str());
+        BotReportAddClassHeader(ClassName, Source, SuperName);
 
         int32 EmittedLines = 0;
         int32 OmittedLines = 0;
@@ -9569,6 +9968,7 @@ namespace
                         WriteNativeBotsLog("[BotSDK] class=%s fn=%s owner=%s params=%s",
                             ClassName.c_str(), FunctionName.c_str(), OwnerName.c_str(),
                             ParamsText.c_str());
+                        BotReportAddClassFunction(FunctionName, OwnerName, ParamsText);
                     }
                 }
                 Child = Next;
@@ -9598,6 +9998,8 @@ namespace
                             PropertyName.c_str(), TypeName.c_str(), ClassName.c_str(),
                             OwnerName.c_str(), Offset, ElementSize,
                             (unsigned long long)PropertyFlags);
+                        BotReportAddClassProperty(PropertyName, TypeName, Offset,
+                            ElementSize, OwnerName);
                     }
                     Property = Next;
                 }
@@ -9630,6 +10032,8 @@ namespace
                                 PropertyName.c_str(), TypeName.c_str(), ClassName.c_str(),
                                 OwnerName.c_str(), Offset, ElementSize,
                                 (unsigned long long)PropertyFlags);
+                            BotReportAddClassProperty(PropertyName, TypeName, Offset,
+                                ElementSize, OwnerName);
                         }
                     }
                     Property = Next;
@@ -9640,21 +10044,27 @@ namespace
         if (OmittedLines > 0)
         {
             WriteNativeBotsLog("[BotSDK] class=%s truncated=%d", ClassName.c_str(), OmittedLines);
+            GBotReportState.ClassLines.push_back(BotReportSanitize(
+                "  truncated=" + std::to_string(OmittedLines), 185));
         }
+        BotReportFlush();
     }
 
     bool DumpBotSdkClassGuarded(const UClass* Class, const char* Source,
         FBotSdkDiscoveryContext& Context) noexcept
     {
+        bool bResult = false;
         __try
         {
             DumpBotSdkClassUnsafe(Class, Source, Context);
-            return true;
+            bResult = true;
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
-            return false;
+            bResult = false;
         }
+        BotReportFlush();
+        return bResult;
     }
 
     void CheckBotSpawnCandidate(UObject* Object, const std::string& ClassName,
@@ -10894,18 +11304,26 @@ namespace
                         "[Bots] identity team=set team=%u squad=%u",
                         static_cast<unsigned>(PlayerState->TeamIndex),
                         static_cast<unsigned>(PlayerState->SquadId));
+                    char IdentityLine[128]{};
+                    std::snprintf(IdentityLine, sizeof(IdentityLine),
+                        "team=set team=%u squad=%u",
+                        static_cast<unsigned>(PlayerState->TeamIndex),
+                        static_cast<unsigned>(PlayerState->SquadId));
+                    BotReportAddIdentity(IdentityLine);
                 }
                 else if (!bHostTeamOk && bTeamUnset && !State.bIdentityGapLogged)
                 {
                     State.bIdentityGapLogged = true;
                     WriteNativeBotsEventLog(
                         "[Bots] identity team=gap reason=host_team_missing");
+                    BotReportAddIdentity("team=gap reason=host_team_missing");
                 }
             }
             else if (!bPlayerStateLayoutOk && !State.bIdentityGapLogged)
             {
                 State.bIdentityGapLogged = true;
                 WriteNativeBotsEventLog("[Bots] identity team=gap reason=layout_mismatch");
+                BotReportAddIdentity("team=gap reason=layout_mismatch");
             }
 
             const int BotNumber = ++State.NameCounter;
@@ -10956,11 +11374,13 @@ namespace
             if (bNameSet)
             {
                 WriteNativeBotsEventLog("[Bots] identity name=set");
+                BotReportAddIdentity("name=set name=" + Name);
             }
             else
             {
                 WriteNativeBotsEventLog(
                     "[Bots] identity name=gap reason=player_name_property_missing");
+                BotReportAddIdentity("name=gap reason=player_name_property_missing");
             }
         }
     }
@@ -10978,8 +11398,19 @@ namespace
             {
                 State.bIdentityGapLogged = true;
                 WriteNativeBotsEventLog("[Bots] identity gap=failed reason=exception");
+                BotReportAddIdentity("gap=failed reason=exception");
             }
         }
+    }
+
+    void LogNativeBotPathResult(const char* Path, bool bOk, const std::string& Reason)
+    {
+        char Line[512]{};
+        std::snprintf(Line, sizeof(Line), "[Bots] path=%s result=%s reason=%s",
+            Path ? Path : "unknown", bOk ? "ok" : "failed",
+            Reason.empty() ? "unknown" : Reason.c_str());
+        WriteNativeBotsEventLog("%s", Line);
+        BotReportAddPath(Line);
     }
 
     bool RunSpawnAttempt(UWorld* World, AFortGameMode* GameMode,
@@ -11044,8 +11475,7 @@ namespace
                     bOk = InvokeSpawnFunction(Candidate.Object, Candidate.Function, Context,
                         "wrapper", GameState, Reason);
             }
-            WriteNativeBotsEventLog("[Bots] path=wrapper result=%s reason=%s",
-                bOk ? "ok" : "failed", Reason.empty() ? "unknown" : Reason.c_str());
+            LogNativeBotPathResult("wrapper", bOk, Reason);
             if (bOk)
                 return true;
         }
@@ -11083,8 +11513,7 @@ namespace
                     }
                 }
             }
-            WriteNativeBotsEventLog("[Bots] path=spawner result=%s reason=%s",
-                bOk ? "ok" : "failed", Reason.empty() ? "unknown" : Reason.c_str());
+            LogNativeBotPathResult("spawner", bOk, Reason);
             if (bOk)
                 return true;
         }
@@ -11116,8 +11545,7 @@ namespace
                         "reflection", GameState, Reason);
                 }
             }
-            WriteNativeBotsEventLog("[Bots] path=reflection result=%s reason=%s",
-                bOk ? "ok" : "failed", Reason.empty() ? "unknown" : Reason.c_str());
+            LogNativeBotPathResult("reflection", bOk, Reason);
             if (bOk)
                 return true;
         }
@@ -11335,6 +11763,7 @@ namespace
             GNativeBotsState.World = World;
             GNativeBotsState.GameState = nullptr;
             ResetNativeBotsMatchState();
+            BotReportResetForMatch();
         }
 
         int Requested = FConfiguration::BotCount.load(std::memory_order_acquire);
@@ -11352,6 +11781,7 @@ namespace
             NativeBots::GSpawned.store(GNativeBotsState.Spawned, std::memory_order_release);
             NativeBots::GFailed.store(GNativeBotsState.Failed, std::memory_order_release);
             NativeBots::GStreak.store(GNativeBotsState.Streak, std::memory_order_release);
+            BotReportSetUnavailable("world_state_missing");
             return;
         }
 
@@ -11359,7 +11789,10 @@ namespace
         {
             GNativeBotsState.GameState = reinterpret_cast<UObject*>(GameState);
             ResetNativeBotsMatchState();
+            BotReportResetForMatch();
         }
+
+        BotReportEnsure(World, GameMode, GameState);
 
         UObject* BotManager = GameMode->HasServerBotManager()
             ? GameMode->ServerBotManager : nullptr;
@@ -11369,6 +11802,7 @@ namespace
         ApplyBotIdentityGuarded(GameState, GameMode, HostController, GNativeBotsState);
 
         int Alive = CountNativeAliveBots(GameMode, GameState);
+        bool bJustFailed = false;
         if (!GNativeBotsState.bFailedTerminal && Requested > 0 &&
             GNativeBotsState.Spawned < Requested && Alive < Requested &&
             (GNativeBotsState.NextAttemptMs == 0 || Now >= GNativeBotsState.NextAttemptMs))
@@ -11389,6 +11823,7 @@ namespace
                 if (GNativeBotsState.Streak >= 5)
                 {
                     GNativeBotsState.bFailedTerminal = true;
+                    bJustFailed = true;
                     WriteNativeBotsEventLog(
                         "[Bots] status=failed reason=streak_limit failed=%d",
                         GNativeBotsState.Failed);
@@ -11407,8 +11842,9 @@ namespace
         NativeBots::GFailed.store(GNativeBotsState.Failed, std::memory_order_release);
         NativeBots::GStreak.store(GNativeBotsState.Streak, std::memory_order_release);
 
-        if (GNativeBotsState.LastTickLogMs == 0 ||
-            Now >= GNativeBotsState.LastTickLogMs + 1000)
+        const bool bEmitTick = GNativeBotsState.LastTickLogMs == 0 ||
+            Now >= GNativeBotsState.LastTickLogMs + 1000;
+        if (bEmitTick)
         {
             WriteNativeBotsEventLog(
                 "[Bots] tick alive=%d requested=%d spawned=%d failed=%d streak=%d",
@@ -11416,6 +11852,18 @@ namespace
                 GNativeBotsState.Streak);
             GNativeBotsState.LastTickLogMs = Now;
         }
+
+        const char* ReportStatus = "active";
+        if (GNativeBotsState.bFailedTerminal)
+            ReportStatus = "failed reason=streak_limit";
+        else if (Status == NativeBots::EStatus::Unavailable)
+            ReportStatus = "unavailable";
+        else if (Status == NativeBots::EStatus::Disabled)
+            ReportStatus = "disabled";
+        BotReportUpdateCounters(Alive, Requested, GNativeBotsState.Spawned,
+            GNativeBotsState.Failed, GNativeBotsState.Streak, ReportStatus,
+            bEmitTick || bJustFailed);
+        BotReportObserveMatchEnd(GameMode, GameState);
     }
 
     void NativeBotsHandleException()
@@ -11436,6 +11884,7 @@ namespace
             LastExceptionLogMs = Now;
             WriteNativeBotsEventLog("[Bots] native unavailable reason=exception");
         }
+        BotReportSetUnavailable("exception");
     }
 }
 
