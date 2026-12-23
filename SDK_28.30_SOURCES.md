@@ -1,9 +1,9 @@
 # Fortnite 28.30 (Chapter 5 Season 1) – Quellen für Bot-/Boss-SDK-Daten
 
-Stand: R13, 2026-12-23. Ziel-Build: `++Fortnite+Release-28.30-CL-31511038`
+Stand: R14, 2026-12-23. Ziel-Build: `++Fortnite+Release-28.30-CL-31511038`
 (Windows, UE 5.5, Release 2024-02-22).
 
-Diese Datei dokumentiert öffentliche Quellen für die in R12/R13 gesuchten
+Diese Datei dokumentiert öffentliche Quellen für die in R12–R14 gesuchten
 Signaturen und Offsets. Vertrauensgrad:
 
 - **belegt**: Quelle nennt den Build 28.30 / CL 31511038 und enthält die Angabe direkt.
@@ -58,6 +58,137 @@ Signaturen und Offsets. Vertrauensgrad:
   erreichbar, wird `[Bots] spawnai unavailable reason=service_not_found`
   geloggt. Der Pfad `UFortServerBotManagerAthena::SpawnBot` entfällt als
   Wrapper-Pfad; `RequestSpawn` bleibt Pfad 2, Reflection Pfad 3.
+
+### 0b. `UFortAthenaAISpawnerDataComponentList` / `UFortAthenaAISpawnerData` (R14)
+
+Alles aus demselben 28.30-Dump (`FortniteAI_classes.h` bzw. `FortniteGame_classes.h`).
+
+#### `UFortAthenaAISpawnerData` (Basis)
+
+- `FortniteGame_classes.h` Zeile 16923: `UFortAthenaSpawnerDataBase : UObject`,
+  Größe `0x48`, geerbt `0x28`, Feld `DescriptorTag` `0x28` (`0x20`).
+- `FortniteAI_classes.h` Zeilen 300–346:
+  `UFortAthenaAISpawnerData : UFortAthenaSpawnerDataBase`, Größe `0x118`,
+  geerbt `0x48`.
+- Felder: `ClassComponentList` `0x48` (`TArray<UFortAthenaAISpawnerDataComponent*>`),
+  `InventoryComponent` `0x58`, `SpawnParamsComponent` `0x60`,
+  `BehaviorComponent` `0x68`, `AffiliationComponent` `0x70`,
+  `LODComponent` `0x78`, `DebugComponent` `0x80`, `AnalyticComponent` `0x88`,
+  `GameplayComponent` `0x90`, `ConversationComponent` `0x98`,
+  `VoiceComponent` `0xa0`, `CosmeticComponent` `0xa8`,
+  `ChanceEncounterComponent` `0xb0`, `OptimizationComponent` `0xb8`,
+  `GameplayAbilityComponent` `0xc0`, `PerceptionComponent` `0xc8`,
+  `SmartObjectComponent` `0xd0`, `GroupComponent` `0xd8`,
+  `ScriptComponent` `0xe0`, `TokenComponent` `0xe8`,
+  `SpawnIntervalOverride` `0xf0` (`0x28`).
+- Belegte Konstruktionsfunktionen:
+  - `static UFortAthenaAISpawnerDataComponentList* CreateComponentListFromClass(
+    UFortAthenaAISpawnerData* AISpawnerDataClass, UObject* OuterObject)`
+    (Zeile 344; Flags `Final|RequiredAPI|Native|Static|Public|BlueprintCallable`;
+    RVA `@ game+0x9d281c8`). Beide Parameter sind je `8` Bytes, Rückgabe `8` Bytes.
+  - `UFortAthenaAISpawnerDataComponentList* CreateComponentList(UObject* OuterObject)`
+    (Zeile 345; Flags `Final|RequiredAPI|Native|Public|BlueprintCallable|BlueprintPure|Const`;
+    RVA `@ game+0x9d28138`). Parameter `8` Bytes, Rückgabe `8` Bytes.
+- Ableitungen im Dump:
+  - `UFortAthenaAIBotSpawnerData : UFortAthenaAISpawnerData`, Größe `0x140`
+    (Zeilen 348–364), zusätzlich `SkillSetComponent` `0x118`,
+    `ConstructionComponent` `0x120`, `VehicleComponent` `0x128`,
+    `CoverComponent` `0x130`, `PerksComponent` `0x138`.
+  - `UFortAthenaNPCSpawnerData : UFortAthenaAIBotSpawnerData`, Größe `0x140`
+    (Zeilen 365–368), keine eigenen Felder.
+  - `UFortAthenaPlayerBotSpawnerData : UFortAthenaAIBotSpawnerData`, Größe `0x140`
+    (Zeilen 369–372), keine eigenen Felder. **Bevorzugte Data-Klasse für `SpawnAI`.**
+
+#### `UFortAthenaAISpawnerDataComponentList`
+
+- `FortniteAI_classes.h` Zeilen 4848–4861:
+  `UFortAthenaAISpawnerDataComponentList : UObject`, Größe `0x88`, geerbt `0x28`,
+  `pad_28[0x60]` – keine reflektierten Felder.
+- Funktionen:
+  - `OverrideComponentClass(UFortAthenaAISpawnerDataComponent* NewComponentSubClass)`
+    → `UFortAthenaAISpawnerDataComponentList*` (Zeile 4853; Parameter `8` Bytes,
+    Rückgabe `8` Bytes; RVA `@ game+0x9d28b94`).
+  - `OverrideComponent(UFortAthenaAISpawnerDataComponent* NewComponent)`
+    → `UFortAthenaAISpawnerDataComponentList*` (Zeile 4854; `8`/`8` Bytes;
+    RVA `@ game+0x9d28b04`).
+  - `GetSpawnTransform() -> FTransform` (Zeile 4855).
+  - `GetOrCreateComponentClassForModification(UObject* ComponentOuter,
+    UFortAthenaAISpawnerDataComponent* ClassToClone) -> UFortAthenaAISpawnerDataComponent*`
+    (Zeile 4856; `8`/`8`/`8` Bytes).
+  - `GetList() -> TArray<UFortAthenaAISpawnerDataComponent*>` (Zeile 4857).
+  - `GetDefaultPawn() -> APawn*` (Zeile 4858).
+  - `GetComponentClassForModification(UFortAthenaAISpawnerDataComponent* ClassToGet)
+    -> UFortAthenaAISpawnerDataComponent*` (Zeile 4859; `8`/`8` Bytes).
+- **Kein `AddComponent` an dieser Klasse im Dump.** Die Engine-Funktion
+  `Engine.Actor.AddComponent` ist unabhängig und gehört nicht hierzu. R14 nutzt
+  daher `CreateComponentListFromClass` und danach `OverrideComponentClass`.
+
+#### Belegte Komponentenklassen für die Teile
+
+- **Skin/Kosmetik**: `UFortAthenaAISpawnerDataComponent_CosmeticLoadout`
+  (Zeilen 5645–5657), Größe `0x1f0`, geerbt `0x48`;
+  Basis `UFortAthenaAISpawnerDataComponent_AIBotCosmeticBase` (Zeilen 5184–5197,
+  Größe `0x48`) mit `CosmeticOverrideList` `0x30`, `RetargetingDefinition` `0x40`,
+  `GetLoadout`, `GetAllLoadouts`, `AddCosmeticOverrideItemDef`.
+  `CosmeticLoadout` hat `CosmeticLoadout` `0x48` (`0x170`), `WeightedLoadouts`
+  `0x1b8`, `CustomCharacterParts` `0x1c8`, `bCanShowDefaultSkin` `0x1d8`,
+  `FallbackTag` `0x1dc`, `AnimBPOverride` `0x1e0`, `AnimBPOverridePriority` `0x1e8`.
+  Alternativ existiert `UFortAthenaAISpawnerDataComponent_CosmeticLibrary`
+  (Zeilen 5630–5643).
+- **Team**: `UFortAthenaAISpawnerDataComponent_AIBotAffiliation`
+  (Zeilen 4982–5009), Größe `0x2e8`, geerbt `0xe8`. Basis
+  `UFortAthenaAISpawnerDataComponent_AffiliationBase` (Zeilen 4877–4905) mit
+  `OverrideTeamIndex` `0xe4`, `SetOverrideTeamIndex(int32_t)` (Zeile 4884),
+  `GetTeamID(int32_t& OutTeamId)` (Zeile 4898). `AIBotAffiliation` ergänzt
+  `GetSquadID(int32_t& OutSquadId)` (Zeile 5008) und `NameSettingsAfterReveal` `0x258`.
+- **Name**: `UFortAthenaAISpawnerDataComponent_AIBotGameplay` (Zeilen 5355–5419),
+  Größe `0x8e8`, geerbt `0x340`; `NameSettings` `0x340`
+  (`UFortBotNameSettings*`), `SkillLevelOverride` `0x580`;
+  `SetNameSettings(EBotNamingMode InNamingMode, FString InName,
+  bool bInAddPlayerIDSuffix)` (Zeile 5414).
+  `UFortBotNameSettings` (Zeilen 391–397), Größe `0x50`: `NamingMode` `0x28`,
+  `OverrideName` `0x30`, `bAddPlayerIDSuffix` `0x48`.
+- **Loadout/Waffen**: `UFortAthenaAISpawnerDataComponent_InventoryBase`
+  (Zeilen 5473–5493), Größe `0xd8`, geerbt `0x30`; `Items` `0x30`
+  (`TArray<FItemAndCount>`), `LootInfo` `0xc0`, Flags `0xd0`–`0xd4`;
+  `SetInventoryItems` (Zeile 5490), `SetAddStartingItemsToInventory` (5491),
+  `GetInventoryItems` (5492), `GetAddStartingItemsToInventory` (5493).
+  `UFortAthenaAISpawnerDataComponent_AIBotInventory` (Zeilen 5496–5508), Größe
+  `0xf8`: `EditorOnlyItems` `0xe0`, `bGrantPickAxe` `0xf0`,
+  `SetGrantPickAxe`/`GetGrantPickAxe`. `UFortAthenaAISpawnerDataComponent_RandomInventory`
+  (Zeilen 5707–5712), Größe `0x108`, geerbt `0xf8`, Feld `Loadouts` `0xf8`
+  (`TArray<FWeightedAIInventoryLoadout>`). `RandomInventory` erbt `Items` und
+  `bGrantPickAxe`; deckt damit Loadout und Waffen in einer Komponente ab.
+- **Skill-Level**: `UFortAthenaAISpawnerDataComponent_AIBotSkillset`
+  (Zeilen 5543–5574), Größe `0x120`, geerbt `0x30`; `Skill` `0xf0`
+  (`FScalableFloat`), `bUseMatchMMRToOverrideSkillLevel` `0xc8`,
+  `SkillOverride` `0x118`, `SetSkill(float)` (Zeile 5573).
+  `UFortAthenaAISpawnerDataComponent_PlayerBotSkillset` (Zeilen 5576–5580),
+  Größe `0x128`, geerbt `0x120`, zusätzlich `WarmUpSkillSet` `0x120`.
+
+#### Nicht im Dump vorhanden
+
+- Kein `AddComponent` an `UFortAthenaAISpawnerDataComponentList` (nur
+  `OverrideComponentClass`/`OverrideComponent`/`GetOrCreateComponentClassForModification`).
+- Keine eigenen PlayerBot-Komponentenklassen für Skin, Loadout, Waffen oder Name;
+  dafür werden die gemeinsamen `AIBot*`-Komponenten genutzt.
+- `UFortAthenaPlayerBotSpawnerData` hat keine eigenen Felder; Blueprint-Unterklassen
+  sind im nativen Dump nicht enthalten. Keine Klassenpfade erfunden.
+
+#### Umsetzung R14
+
+- Data-Klasse in Reihenfolge: `FortAthenaPlayerBotSpawnerData` →
+  `FortAthenaAIBotSpawnerData` → `FortAthenaAISpawnerData` (jeweils CDO).
+- `CreateComponentListFromClass` wird zuerst genutzt und streng geprüft:
+  Params `AISpawnerDataClass` (`8`), `OuterObject` (`8`), Rückgabe `ReturnValue`
+  (`8`). Jede Abweichung führt ohne Aufruf zu
+  `[Bots] spawnailist failed fn=CreateComponentListFromClass reason=layout_mismatch`.
+- Fallback ist `CreateComponentList(OuterObject)` mit eigenem strengen Buffer.
+- Danach `OverrideComponentClass(NewComponentSubClass)` streng geprüft (`8` Bytes,
+  Rückgabe `8` Bytes); je Teil `skin_cosmetic`, `team`, `name`, `loadout`,
+  `weapons` (über `RandomInventory` geerbt), `skill`.
+- Ergebnis steht in `Magnesium_BotSDK.txt` unter `[spawnailist]` mit
+  `data_class=`, `create_fn=`, `part=... result=...`, `missing=` und `not_in_dump=`.
 
 ### 1. `UFortServerBotManagerAthena::SpawnBot`
 
@@ -195,14 +326,19 @@ Signaturen und Offsets. Vertrauensgrad:
 - **Belegt für 28.30**: `UAthenaAIServicePlayerBots::SpawnAI` (3 Parameter,
   Rückgabe `APawn*`), Service-Fundwege über `UFortAISystem::AIServiceManager`
   (`0x210`) / `AIServices` (`0x50`), `AthenaAIBlueprintLibrary::GetAIServicePlayerBots`
-  und `CachedAIServicePlayerBots` (`0x890`), `UAthenaAISpawner::RequestSpawn`
-  (3 Parameter),
+  und `CachedAIServicePlayerBots` (`0x890`), `UFortAthenaAISpawnerData::CreateComponentListFromClass`
+  und `CreateComponentList`, `UFortAthenaAISpawnerDataComponentList::OverrideComponentClass`,
+  `UFortAthenaPlayerBotSpawnerData` sowie die Komponenten `CosmeticLoadout`,
+  `AIBotAffiliation`, `AIBotGameplay`, `RandomInventory`/`AIBotInventory` und
+  `PlayerBotSkillset`, `UAthenaAISpawner::RequestSpawn` (3 Parameter),
   `UAthenaAISpawnerDataComponentList` (Größe `0x88`, keine Felder),
   `UFortAthenaLivingWorldManager` (Größe `0xcb0`, `OnActorSpawned`, Spawn-API),
   Offsets `TeamIndex 0x10F1`, `SquadId 0x125C`, `PlayerNamePrivate 0x328`,
   `bIsABot 0x29A` sowie weitere Layout-Felder.
-- **Weiter offen**: Laufzeitverhalten von `SpawnAI` im 28.30-Spiel (ob der
-  Dienst im Match tatsächlich existiert und der Aufruf einen Bot erzeugt),
+- **Weiter offen**: Laufzeitverhalten von `SpawnAI` und der zusammengebauten
+  ComponentList im 28.30-Spiel (ob der Dienst existiert, die Overrides greifen
+  und ein vollständiger Bot mit Skin, Team, Name, Loadout/Waffen und Skill
+  entsteht),
   `UFortServerBotManagerAthena::SpawnBot` (Klasse fehlt im 28.30-Dump),
   `UAthenaAISystem::PlayerBotManager` (im Dump nicht vorhanden) und die
   Boss-Pfade `BP_AIBSD_PaprikaBoss_*_C`.

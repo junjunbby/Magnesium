@@ -9069,6 +9069,9 @@ namespace
         bool bComponentScanDone = false;
         UObject* BotCustomizationData = nullptr;
         UObject* ComponentList = nullptr;
+        UObject* SpawnAiComponentList = nullptr;
+        bool bSpawnAiListTried = false;
+        std::string SpawnAiListReason;
         std::unordered_set<AFortPlayerStateAthena*> KnownBotStates;
     };
 
@@ -9121,6 +9124,9 @@ namespace
         GNativeBotsState.bComponentScanDone = false;
         GNativeBotsState.BotCustomizationData = nullptr;
         GNativeBotsState.ComponentList = nullptr;
+        GNativeBotsState.SpawnAiComponentList = nullptr;
+        GNativeBotsState.bSpawnAiListTried = false;
+        GNativeBotsState.SpawnAiListReason.clear();
         GNativeBotsState.KnownBotStates.clear();
         NativeBots::GStreak.store(0, std::memory_order_release);
     }
@@ -9176,6 +9182,7 @@ namespace
         std::vector<std::string> PathLines;
         std::string ServiceLine = "service=nicht gefunden";
         std::string PathCountersLine = "spawnai=0/0 spawner=0/0 reflection=0/0";
+        std::vector<std::string> SpawnAiListLines;
         std::vector<std::string> LivingWorldLines;
         std::string LivingWorldLastTickLine = "none";
         std::string LivingWorldStatusLine = "status=disabled";
@@ -9327,6 +9334,13 @@ namespace
             for (const std::string& Line : GBotReportState.PathLines)
                 Append(Line);
 
+        Append("[spawnailist]");
+        if (GBotReportState.SpawnAiListLines.empty())
+            Append("none");
+        else
+            for (const std::string& Line : GBotReportState.SpawnAiListLines)
+                Append(Line);
+
         Append("[counters]");
         Append(GBotReportState.PathCountersLine);
         Append("last_tick: " + GBotReportState.LastTickLine);
@@ -9379,6 +9393,7 @@ namespace
         GBotReportState.PathLines.clear();
         GBotReportState.ServiceLine = "service=nicht gefunden";
         GBotReportState.PathCountersLine = "spawnai=0/0 spawner=0/0 reflection=0/0";
+        GBotReportState.SpawnAiListLines.clear();
         GBotReportState.LivingWorldLines.clear();
         GBotReportState.LivingWorldLastTickLine = "none";
         GBotReportState.LivingWorldStatusLine = "status=disabled";
@@ -9526,6 +9541,14 @@ namespace
     void BotReportSetPathCounters(const std::string& Line)
     {
         GBotReportState.PathCountersLine = BotReportSanitize(Line, 185);
+    }
+
+    void BotReportSetSpawnAiList(const std::vector<std::string>& Lines)
+    {
+        GBotReportState.SpawnAiListLines.clear();
+        for (const std::string& Line : Lines)
+            GBotReportState.SpawnAiListLines.push_back(BotReportSanitize(Line, 185));
+        BotReportFlush();
     }
 
     void BotReportAddIdentity(const std::string& Line)
@@ -11280,6 +11303,471 @@ namespace
         return true;
     }
 
+    bool ReadPointerReturn(const FBotSpawnReturnParam& ReturnParam,
+        const std::vector<uint8>& Buffer, void*& OutValue)
+    {
+        OutValue = nullptr;
+        if (!ReturnParam.bFound || ReturnParam.Size != sizeof(void*) ||
+            ReturnParam.Offset > Buffer.size() ||
+            ReturnParam.Size > Buffer.size() - ReturnParam.Offset)
+            return false;
+        std::memcpy(&OutValue, Buffer.data() + ReturnParam.Offset, sizeof(void*));
+        return true;
+    }
+
+    // R14: strict buffer for UFortAthenaAISpawnerData::CreateComponentListFromClass(
+    //     UFortAthenaAISpawnerData* AISpawnerDataClass, UObject* OuterObject)
+    bool BuildCreateFromClassParams(UFunction* Function, void* DataClassArg, void* OuterArg,
+        std::vector<uint8>& OutBuffer, FBotSpawnReturnParam& OutReturn, std::string& OutReason)
+    {
+        OutReason.clear();
+        OutReturn = FBotSpawnReturnParam();
+        if (!Function)
+        {
+            OutReason = "function_missing";
+            return false;
+        }
+        auto Params = Function->GetParamsNamed();
+        if (Params.Size < 0x18 || Params.Size > 0x40 || Params.NameOffsetMap.size() != 3)
+        {
+            OutReason = "layout_mismatch";
+            return false;
+        }
+        OutBuffer.assign(Params.Size, 0);
+        constexpr uint64 CPF_Parm = 0x80;
+        constexpr uint64 CPF_OutParm = 0x100;
+        constexpr uint64 CPF_ReturnParm = 0x400;
+        constexpr uint64 CPF_ReferenceParm = 0x8000000;
+        bool bSeenClass = false;
+        bool bSeenOuter = false;
+        bool bSeenReturn = false;
+        for (const auto& Param : Params.NameOffsetMap)
+        {
+            if (!(Param.PropertyFlags & CPF_Parm))
+                continue;
+            if (Param.Offset > Params.Size || Param.ElementSize > Params.Size - Param.Offset)
+            {
+                OutReason = "layout_mismatch";
+                return false;
+            }
+            if (Param.PropertyFlags & CPF_ReturnParm)
+            {
+                if (Param.ElementSize != sizeof(void*) || bSeenReturn ||
+                    Param.Name != "ReturnValue")
+                {
+                    OutReason = "layout_mismatch";
+                    return false;
+                }
+                bSeenReturn = true;
+                OutReturn.bFound = true;
+                OutReturn.Offset = Param.Offset;
+                OutReturn.Size = Param.ElementSize;
+                OutReturn.Flags = Param.PropertyFlags;
+                continue;
+            }
+            if (Param.PropertyFlags & (CPF_OutParm | CPF_ReferenceParm))
+            {
+                OutReason = "layout_mismatch";
+                return false;
+            }
+            const std::string Name = Param.Name.c_str();
+            if (Name == "AISpawnerDataClass")
+            {
+                if (Param.ElementSize != sizeof(void*) || bSeenClass)
+                {
+                    OutReason = "layout_mismatch";
+                    return false;
+                }
+                void* Value = DataClassArg;
+                std::memcpy(OutBuffer.data() + Param.Offset, &Value, sizeof(void*));
+                bSeenClass = true;
+            }
+            else if (Name == "OuterObject")
+            {
+                if (Param.ElementSize != sizeof(void*) || bSeenOuter)
+                {
+                    OutReason = "layout_mismatch";
+                    return false;
+                }
+                void* Value = OuterArg;
+                std::memcpy(OutBuffer.data() + Param.Offset, &Value, sizeof(void*));
+                bSeenOuter = true;
+            }
+            else
+            {
+                OutReason = "layout_mismatch";
+                return false;
+            }
+        }
+        if (!bSeenClass || !bSeenOuter || !bSeenReturn)
+        {
+            OutReason = "layout_mismatch";
+            return false;
+        }
+        return true;
+    }
+
+    // R14 fallback: UFortAthenaAISpawnerData::CreateComponentList(UObject* OuterObject)
+    bool BuildCreateListParams(UFunction* Function, void* OuterArg,
+        std::vector<uint8>& OutBuffer, FBotSpawnReturnParam& OutReturn, std::string& OutReason)
+    {
+        OutReason.clear();
+        OutReturn = FBotSpawnReturnParam();
+        if (!Function)
+        {
+            OutReason = "function_missing";
+            return false;
+        }
+        auto Params = Function->GetParamsNamed();
+        if (Params.Size < 0x10 || Params.Size > 0x30 || Params.NameOffsetMap.size() != 2)
+        {
+            OutReason = "layout_mismatch";
+            return false;
+        }
+        OutBuffer.assign(Params.Size, 0);
+        constexpr uint64 CPF_Parm = 0x80;
+        constexpr uint64 CPF_OutParm = 0x100;
+        constexpr uint64 CPF_ReturnParm = 0x400;
+        constexpr uint64 CPF_ReferenceParm = 0x8000000;
+        bool bSeenOuter = false;
+        bool bSeenReturn = false;
+        for (const auto& Param : Params.NameOffsetMap)
+        {
+            if (!(Param.PropertyFlags & CPF_Parm))
+                continue;
+            if (Param.Offset > Params.Size || Param.ElementSize > Params.Size - Param.Offset)
+            {
+                OutReason = "layout_mismatch";
+                return false;
+            }
+            if (Param.PropertyFlags & CPF_ReturnParm)
+            {
+                if (Param.ElementSize != sizeof(void*) || bSeenReturn ||
+                    Param.Name != "ReturnValue")
+                {
+                    OutReason = "layout_mismatch";
+                    return false;
+                }
+                bSeenReturn = true;
+                OutReturn.bFound = true;
+                OutReturn.Offset = Param.Offset;
+                OutReturn.Size = Param.ElementSize;
+                OutReturn.Flags = Param.PropertyFlags;
+                continue;
+            }
+            if (Param.PropertyFlags & (CPF_OutParm | CPF_ReferenceParm))
+            {
+                OutReason = "layout_mismatch";
+                return false;
+            }
+            if (Param.Name != "OuterObject" || Param.ElementSize != sizeof(void*) || bSeenOuter)
+            {
+                OutReason = "layout_mismatch";
+                return false;
+            }
+            void* Value = OuterArg;
+            std::memcpy(OutBuffer.data() + Param.Offset, &Value, sizeof(void*));
+            bSeenOuter = true;
+        }
+        if (!bSeenOuter || !bSeenReturn)
+        {
+            OutReason = "layout_mismatch";
+            return false;
+        }
+        return true;
+    }
+
+    // R14: strict buffer for
+    // UFortAthenaAISpawnerDataComponentList::OverrideComponentClass(
+    //     UFortAthenaAISpawnerDataComponent* NewComponentSubClass)
+    bool BuildOverrideComponentClassParams(UFunction* Function, void* ComponentClassArg,
+        std::vector<uint8>& OutBuffer, FBotSpawnReturnParam& OutReturn, std::string& OutReason)
+    {
+        OutReason.clear();
+        OutReturn = FBotSpawnReturnParam();
+        if (!Function)
+        {
+            OutReason = "function_missing";
+            return false;
+        }
+        auto Params = Function->GetParamsNamed();
+        if (Params.Size < 0x10 || Params.Size > 0x30 || Params.NameOffsetMap.size() != 2)
+        {
+            OutReason = "layout_mismatch";
+            return false;
+        }
+        OutBuffer.assign(Params.Size, 0);
+        constexpr uint64 CPF_Parm = 0x80;
+        constexpr uint64 CPF_OutParm = 0x100;
+        constexpr uint64 CPF_ReturnParm = 0x400;
+        constexpr uint64 CPF_ReferenceParm = 0x8000000;
+        bool bSeenClass = false;
+        bool bSeenReturn = false;
+        for (const auto& Param : Params.NameOffsetMap)
+        {
+            if (!(Param.PropertyFlags & CPF_Parm))
+                continue;
+            if (Param.Offset > Params.Size || Param.ElementSize > Params.Size - Param.Offset)
+            {
+                OutReason = "layout_mismatch";
+                return false;
+            }
+            if (Param.PropertyFlags & CPF_ReturnParm)
+            {
+                if (Param.ElementSize != sizeof(void*) || bSeenReturn ||
+                    Param.Name != "ReturnValue")
+                {
+                    OutReason = "layout_mismatch";
+                    return false;
+                }
+                bSeenReturn = true;
+                OutReturn.bFound = true;
+                OutReturn.Offset = Param.Offset;
+                OutReturn.Size = Param.ElementSize;
+                OutReturn.Flags = Param.PropertyFlags;
+                continue;
+            }
+            if (Param.PropertyFlags & (CPF_OutParm | CPF_ReferenceParm))
+            {
+                OutReason = "layout_mismatch";
+                return false;
+            }
+            if (Param.Name != "NewComponentSubClass" ||
+                Param.ElementSize != sizeof(void*) || bSeenClass)
+            {
+                OutReason = "layout_mismatch";
+                return false;
+            }
+            void* Value = ComponentClassArg;
+            std::memcpy(OutBuffer.data() + Param.Offset, &Value, sizeof(void*));
+            bSeenClass = true;
+        }
+        if (!bSeenClass || !bSeenReturn)
+        {
+            OutReason = "layout_mismatch";
+            return false;
+        }
+        return true;
+    }
+
+    const UClass* FindSpawnAiDataClass(const char*& OutName)
+    {
+        OutName = nullptr;
+        const char* Candidates[] = {
+            "FortAthenaPlayerBotSpawnerData",
+            "FortAthenaAIBotSpawnerData",
+            "FortAthenaAISpawnerData"
+        };
+        for (const char* Name : Candidates)
+        {
+            const UClass* Class = SDK::FindClass(Name);
+            if (!Class || !SDK::MemReadable(Class, sizeof(UClass)) ||
+                Class->GetPropertiesSize() <= 0)
+                continue;
+            UObject* DefaultObject = const_cast<UClass*>(Class)->GetDefaultObj();
+            if (!IsSaneObject(DefaultObject))
+                continue;
+            if (!DefaultObject->GetFunction("CreateComponentListFromClass") &&
+                !DefaultObject->GetFunction("CreateComponentList"))
+                continue;
+            OutName = Name;
+            return Class;
+        }
+        return nullptr;
+    }
+
+    UObject* GetSpawnAiComponentList(FNativeBotsRuntimeState& State, UWorld* World)
+    {
+        if (State.bSpawnAiListTried)
+            return IsSaneObject(State.SpawnAiComponentList)
+                ? State.SpawnAiComponentList : nullptr;
+        State.bSpawnAiListTried = true;
+        State.SpawnAiComponentList = nullptr;
+        State.SpawnAiListReason.clear();
+
+        std::vector<std::string> Lines;
+        auto AddLine = [&Lines](const std::string& Line)
+        {
+            Lines.push_back(Line);
+            WriteNativeBotsEventLog("[Bots] spawnailist %s", Line.c_str());
+        };
+        auto Fail = [&](const std::string& Line, const char* Reason) -> UObject*
+        {
+            AddLine(Line);
+            State.SpawnAiListReason = Reason ? Reason : "spawnailist_failed";
+            BotReportSetSpawnAiList(Lines);
+            return nullptr;
+        };
+
+        const UClass* ListClass = SDK::FindClass("FortAthenaAISpawnerDataComponentList");
+        if (!ListClass || !SDK::MemReadable(ListClass, sizeof(UClass)))
+            return Fail("result=failed reason=component_list_class_missing",
+                "spawnailist_class_missing");
+
+        const char* DataName = nullptr;
+        const UClass* DataClass = FindSpawnAiDataClass(DataName);
+        if (!DataClass || !DataName)
+            return Fail("result=failed reason=data_class_missing",
+                "spawnailist_data_class_missing");
+        UObject* DataDefault = const_cast<UClass*>(DataClass)->GetDefaultObj();
+        if (!IsSaneObject(DataDefault))
+            return Fail(std::string("data_class=") + DataName +
+                " result=failed reason=cdo_missing", "spawnailist_cdo_missing");
+        AddLine(std::string("data_class=") + DataName);
+
+        UObject* ComponentList = nullptr;
+        const char* CreateFnName = "none";
+        {
+            UFunction* Function = DataDefault->GetFunction("CreateComponentListFromClass");
+            if (IsSaneObject(reinterpret_cast<UObject*>(Function)))
+            {
+                CreateFnName = "CreateComponentListFromClass";
+                std::vector<uint8> Buffer;
+                FBotSpawnReturnParam ReturnParam;
+                std::string Reason;
+                if (!BuildCreateFromClassParams(Function,
+                        const_cast<UClass*>(DataClass), World, Buffer, ReturnParam, Reason))
+                {
+                    WriteNativeBotsEventLog(
+                        "[Bots] spawnailist failed fn=CreateComponentListFromClass reason=layout_mismatch");
+                    return Fail("create_fn=CreateComponentListFromClass result=failed reason=layout_mismatch",
+                        "spawnailist_layout_mismatch");
+                }
+                if (!InvokeBotSpawnGuarded(DataDefault, Function,
+                        Buffer.empty() ? nullptr : Buffer.data()))
+                    return Fail("create_fn=CreateComponentListFromClass result=failed reason=exception",
+                        "spawnailist_exception");
+                void* Result = nullptr;
+                if (!ReadPointerReturn(ReturnParam, Buffer, Result) || !Result)
+                    return Fail("create_fn=CreateComponentListFromClass result=failed reason=no_result",
+                        "spawnailist_no_result");
+                ComponentList = reinterpret_cast<UObject*>(Result);
+            }
+            else
+            {
+                UFunction* CreateFn = DataDefault->GetFunction("CreateComponentList");
+                if (!IsSaneObject(reinterpret_cast<UObject*>(CreateFn)))
+                    return Fail("create_fn=CreateComponentListFromClass missing=true CreateComponentList missing=true",
+                        "spawnailist_create_missing");
+                CreateFnName = "CreateComponentList";
+                std::vector<uint8> Buffer;
+                FBotSpawnReturnParam ReturnParam;
+                std::string Reason;
+                if (!BuildCreateListParams(CreateFn, World, Buffer, ReturnParam, Reason))
+                {
+                    WriteNativeBotsEventLog(
+                        "[Bots] spawnailist failed fn=CreateComponentList reason=layout_mismatch");
+                    return Fail("create_fn=CreateComponentList result=failed reason=layout_mismatch",
+                        "spawnailist_layout_mismatch");
+                }
+                if (!InvokeBotSpawnGuarded(DataDefault, CreateFn,
+                        Buffer.empty() ? nullptr : Buffer.data()))
+                    return Fail("create_fn=CreateComponentList result=failed reason=exception",
+                        "spawnailist_exception");
+                void* Result = nullptr;
+                if (!ReadPointerReturn(ReturnParam, Buffer, Result) || !Result)
+                    return Fail("create_fn=CreateComponentList result=failed reason=no_result",
+                        "spawnailist_no_result");
+                ComponentList = reinterpret_cast<UObject*>(Result);
+            }
+        }
+        if (!IsSaneObject(ComponentList) || !ComponentList->Class ||
+            !ComponentList->Class->IsA(ListClass))
+            return Fail(std::string("create_fn=") + CreateFnName +
+                " result=failed reason=type_mismatch", "spawnailist_type_mismatch");
+        AddLine(std::string("create_fn=") + CreateFnName + " result=ok");
+
+        struct FSpawnAiListPart
+        {
+            const char* Part;
+            const char* ClassName;
+        };
+        const FSpawnAiListPart Parts[] = {
+            { "skin_cosmetic", "FortAthenaAISpawnerDataComponent_CosmeticLoadout" },
+            { "team", "FortAthenaAISpawnerDataComponent_AIBotAffiliation" },
+            { "name", "FortAthenaAISpawnerDataComponent_AIBotGameplay" },
+            { "loadout", "FortAthenaAISpawnerDataComponent_RandomInventory" },
+            { "weapons", "FortAthenaAISpawnerDataComponent_RandomInventory" },
+            { "skill", "FortAthenaAISpawnerDataComponent_PlayerBotSkillset" },
+        };
+
+        UFunction* OverrideFunction = ComponentList->GetFunction("OverrideComponentClass");
+        std::unordered_set<std::string> AddedClasses;
+        std::vector<std::string> MissingParts;
+        for (const FSpawnAiListPart& Part : Parts)
+        {
+            const std::string ClassName = Part.ClassName ? Part.ClassName : "none";
+            const UClass* PartClass = SDK::FindClass(ClassName.c_str());
+            if (!PartClass || !SDK::MemReadable(PartClass, sizeof(UClass)) ||
+                PartClass->GetPropertiesSize() <= 0)
+            {
+                AddLine(std::string("part=") + Part.Part + " class=" + ClassName +
+                    " result=missing");
+                MissingParts.push_back(Part.Part);
+                continue;
+            }
+            if (AddedClasses.count(ClassName) != 0)
+            {
+                AddLine(std::string("part=") + Part.Part + " class=" + ClassName +
+                    " result=added_inherited");
+                continue;
+            }
+            if (!IsSaneObject(reinterpret_cast<UObject*>(OverrideFunction)))
+            {
+                AddLine(std::string("part=") + Part.Part + " class=" + ClassName +
+                    " result=failed reason=function_missing");
+                MissingParts.push_back(Part.Part);
+                continue;
+            }
+            std::vector<uint8> Buffer;
+            FBotSpawnReturnParam ReturnParam;
+            std::string Reason;
+            if (!BuildOverrideComponentClassParams(OverrideFunction,
+                    const_cast<UClass*>(PartClass), Buffer, ReturnParam, Reason))
+            {
+                WriteNativeBotsEventLog(
+                    "[Bots] spawnailist failed fn=OverrideComponentClass class=%s reason=layout_mismatch",
+                    ClassName.c_str());
+                AddLine(std::string("part=") + Part.Part + " class=" + ClassName +
+                    " result=failed reason=layout_mismatch");
+                MissingParts.push_back(Part.Part);
+                continue;
+            }
+            if (!InvokeBotSpawnGuarded(ComponentList, OverrideFunction,
+                    Buffer.empty() ? nullptr : Buffer.data()))
+            {
+                AddLine(std::string("part=") + Part.Part + " class=" + ClassName +
+                    " result=failed reason=exception");
+                MissingParts.push_back(Part.Part);
+                continue;
+            }
+            void* Result = nullptr;
+            if (!ReadPointerReturn(ReturnParam, Buffer, Result) || !Result)
+            {
+                AddLine(std::string("part=") + Part.Part + " class=" + ClassName +
+                    " result=failed reason=no_result");
+                MissingParts.push_back(Part.Part);
+                continue;
+            }
+            AddedClasses.insert(ClassName);
+            AddLine(std::string("part=") + Part.Part + " class=" + ClassName +
+                " result=added");
+        }
+
+        std::string MissingText;
+        for (const std::string& Part : MissingParts)
+        {
+            if (!MissingText.empty())
+                MissingText += ",";
+            MissingText += Part;
+        }
+        AddLine("missing=" + (MissingText.empty() ? std::string("none") : MissingText));
+        AddLine("not_in_dump=AddComponent,PlayerBotCosmeticComponent,PlayerBotLoadoutComponent,PlayerBotWeaponComponent,PlayerBotNameComponent");
+        State.SpawnAiComponentList = ComponentList;
+        BotReportSetSpawnAiList(Lines);
+        return State.SpawnAiComponentList;
+    }
+
     UObject* GetAISpawnerComponentList(FNativeBotsRuntimeState& State, UWorld* World)
     {
         if (State.bComponentScanDone)
@@ -11906,7 +12394,7 @@ namespace
                         Reason = "spawnai_function_missing";
                     else
                     {
-                        Context.ComponentList = GetAISpawnerComponentList(State, World);
+                        Context.ComponentList = GetSpawnAiComponentList(State, World);
                         if (!Context.ComponentList &&
                             PlayerBotsService->HasDefaultAISpawnerDataComponentList())
                         {
@@ -11918,9 +12406,17 @@ namespace
                                 DefaultList->Class->IsA(ListClass))
                                 Context.ComponentList = DefaultList;
                         }
-                        bBufferAttempted = true;
-                        bOk = InvokeSpawnFunction(Service, Function, Context, "spawnai",
-                            GameState, Reason, &bBufferOk);
+                        if (!Context.ComponentList)
+                        {
+                            Reason = State.SpawnAiListReason.empty()
+                                ? "component_list_missing" : State.SpawnAiListReason;
+                        }
+                        else
+                        {
+                            bBufferAttempted = true;
+                            bOk = InvokeSpawnFunction(Service, Function, Context, "spawnai",
+                                GameState, Reason, &bBufferOk);
+                        }
                     }
                 }
             }
