@@ -169,6 +169,8 @@ struct FConfiguration
 
     static inline std::string BotName = "Magnesium Bot ";
     static inline std::atomic_bool UseCustomBotNames{ false };
+    static inline std::atomic_bool bPlayerBots{ false };
+    static inline std::atomic_int BotCount{ 0 };
     static inline std::atomic_int BotHealth{ 21 };
     static inline std::atomic_int BotShield{ 21 };
     static inline std::atomic_bool bHasPickaxe{ true };

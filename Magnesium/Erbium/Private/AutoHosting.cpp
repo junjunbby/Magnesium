@@ -702,7 +702,9 @@ namespace AutoHosting
                 { "health", FConfiguration::BotHealth.load(std::memory_order_acquire) },
                 { "shield", FConfiguration::BotShield.load(std::memory_order_acquire) },
                 { "use_custom_names", FConfiguration::UseCustomBotNames.load(std::memory_order_acquire) },
-                { "name", FConfiguration::BotName }
+                { "name", FConfiguration::BotName },
+                { "player_bots", FConfiguration::bPlayerBots.load(std::memory_order_acquire) },
+                { "bot_count", FConfiguration::BotCount.load(std::memory_order_acquire) }
             };
 
             Preferences["trickshot"] = {
@@ -1091,6 +1093,10 @@ namespace AutoHosting
             FConfiguration::UseCustomBotNames.store(ReadBool(Bots, "use_custom_names", false),
                 std::memory_order_release);
             FConfiguration::BotName = ReadString(Bots, "name", "Magnesium Bot ");
+            FConfiguration::bPlayerBots.store(ReadBool(Bots, "player_bots", false),
+                std::memory_order_release);
+            FConfiguration::BotCount.store(ClampValue(ReadInt(Bots, "bot_count", 0), 0, 100),
+                std::memory_order_release);
 
             const auto& Trickshot = ReadObject(Preferences, "trickshot");
             FConfiguration::bSaveAndTrackSpawnedObjects.store(ReadBool(Trickshot,
@@ -1313,6 +1319,8 @@ namespace AutoHosting
         FConfiguration::LateGameZone.store(FConfiguration::IsS27() ? 1 : 4,
             std::memory_order_release);
         FConfiguration::bLategameJoin.store(false, std::memory_order_release);
+        FConfiguration::bPlayerBots.store(false, std::memory_order_release);
+        FConfiguration::BotCount.store(0, std::memory_order_release);
         FConfiguration::bAutoDump.store(false, std::memory_order_release);
         FConfiguration::PublishLegacyCustomSafeZone(FCustomSafeZoneNode{});
         GUI::RestoreNormalizedSafeZoneSelection(false, 0.5f, 0.5f);

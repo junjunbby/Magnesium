@@ -13,6 +13,8 @@
 #include "../../Erbium/Public/Calendar.h"
 #include "../../Erbium/Public/ArenaTelemetry.h"
 #include "../../Erbium/Public/Configuration.h"
+#include "../../Erbium/Public/DiagLog.h"
+#include "../../Erbium/Public/NativeBots.h"
 #include "../../Erbium/Support/Public/VersionFeatureAdapter.h"
 #include "../Public/FortLootPackage.h"
 #include "../Public/BuildingFoundation.h"
@@ -34,6 +36,8 @@
 #include <cmath>
 #include <limits>
 #include <vector>
+#include <cstdarg>
+#include <cstdio>
 
 void ShowFoundation(const ABuildingFoundation* Foundation)
 {
@@ -9001,4 +9005,187 @@ void AFortGameMode::PostLoadHook()
     CustomSafeZoneRuntime::SetLegacyPhaseOwnerPath(LegacyOwnerPath);
     CustomSafeZoneRuntime::SetAuthoritativePhasePublisherAvailable(
         bHasAuthoritativeMovingZonePublisher);
+}
+
+namespace
+{
+    struct FNativeBotsRuntimeState
+    {
+        UWorld* World = nullptr;
+        UObject* GameState = nullptr;
+        ULONGLONG LastStateLogMs = 0;
+        std::string LoggedUnavailableReason;
+    };
+
+    FNativeBotsRuntimeState GNativeBotsState;
+
+    void ResetNativeBotsMatchState()
+    {
+        GNativeBotsState.LastStateLogMs = 0;
+        GNativeBotsState.LoggedUnavailableReason.clear();
+    }
+
+    void WriteNativeBotsLog(const char* Format, ...)
+    {
+        if (!FConfiguration::bPlayerBots.load(std::memory_order_acquire) ||
+            !FConfiguration::bVerboseDiag.load(std::memory_order_acquire))
+        {
+            return;
+        }
+
+        char Line[512]{};
+        va_list Args;
+        va_start(Args, Format);
+        vsnprintf_s(Line, sizeof(Line), _TRUNCATE, Format, Args);
+        va_end(Args);
+        if (!Line[0])
+            return;
+
+        SDK::DbgLog("%s\n", Line);
+        DiagLog::WriteLine("%s", Line);
+    }
+
+    int CountNativeAliveBots(AFortGameMode* GameMode, AFortGameStateAthena* GameState)
+    {
+        int Alive = 0;
+        if (GameState && GameState->HasPlayerArray())
+        {
+            for (int32 Index = 0; Index < GameState->PlayerArray.Num(); ++Index)
+            {
+                auto PlayerState = GameState->PlayerArray[Index];
+                if (PlayerState && PlayerState->HasbIsABot() && PlayerState->bIsABot)
+                    ++Alive;
+            }
+        }
+
+        if (Alive == 0 && GameMode && GameMode->HasAliveBots())
+            Alive = GameMode->AliveBots.Num();
+        return Alive;
+    }
+
+    void NativeBotsTickUnsafe()
+    {
+        if (!FConfiguration::bPlayerBots.load(std::memory_order_acquire))
+        {
+            NativeBots::GStatus.store(static_cast<int>(NativeBots::EStatus::Disabled),
+                std::memory_order_release);
+            NativeBots::GAlive.store(0, std::memory_order_release);
+            NativeBots::GRequested.store(0, std::memory_order_release);
+            NativeBots::GSpawned.store(0, std::memory_order_release);
+            NativeBots::GFailed.store(0, std::memory_order_release);
+            GNativeBotsState.LastStateLogMs = 0;
+            GNativeBotsState.LoggedUnavailableReason.clear();
+            return;
+        }
+
+        UWorld* World = UWorld::GetWorld();
+        AFortGameMode* GameMode = World && World->AuthorityGameMode
+                ? (AFortGameMode*)World->AuthorityGameMode : nullptr;
+        AFortGameStateAthena* GameState = World ? (AFortGameStateAthena*)World->GameState : nullptr;
+        if (GameMode && GameMode->GameState)
+            GameState = GameMode->GameState;
+
+        if (World != GNativeBotsState.World)
+        {
+            GNativeBotsState.World = World;
+            GNativeBotsState.GameState = nullptr;
+            ResetNativeBotsMatchState();
+        }
+
+        if (!World || !GameMode || !GameState)
+        {
+            NativeBots::GStatus.store(static_cast<int>(NativeBots::EStatus::Unavailable),
+                std::memory_order_release);
+            NativeBots::GAlive.store(0, std::memory_order_release);
+            NativeBots::GRequested.store(0, std::memory_order_release);
+            NativeBots::GSpawned.store(0, std::memory_order_release);
+            NativeBots::GFailed.store(0, std::memory_order_release);
+            return;
+        }
+
+        if ((UObject*)GameState != GNativeBotsState.GameState)
+        {
+            GNativeBotsState.GameState = (UObject*)GameState;
+            ResetNativeBotsMatchState();
+        }
+
+        int Requested = FConfiguration::BotCount.load(std::memory_order_acquire);
+        if (Requested < 0)
+            Requested = 0;
+        if (Requested > 100)
+            Requested = 100;
+
+        UObject* BotManager = GameMode->HasServerBotManager()
+                ? GameMode->ServerBotManager : nullptr;
+        const char* Reason = "sdk_missing_athena_ai";
+        if (!IsSaneObject(BotManager))
+            Reason = "server_bot_manager_missing";
+        else if (!BotManager->GetFunction("SpawnBot"))
+            Reason = "spawnbot_function_missing";
+
+        // Do not call the native spawn path here. Magnesium's SDK has no
+        // UAthenaAISystem, UAthenaAISpawner, population tracker or Phoebe
+        // service wrappers, so a safe native request cannot be made yet.
+        NativeBots::GStatus.store(static_cast<int>(NativeBots::EStatus::Unavailable),
+            std::memory_order_release);
+        NativeBots::GAlive.store(CountNativeAliveBots(GameMode, GameState),
+            std::memory_order_release);
+        NativeBots::GRequested.store(Requested, std::memory_order_release);
+        NativeBots::GSpawned.store(0, std::memory_order_release);
+        NativeBots::GFailed.store(0, std::memory_order_release);
+
+        if (!FConfiguration::bVerboseDiag.load(std::memory_order_acquire))
+        {
+            GNativeBotsState.LastStateLogMs = 0;
+            GNativeBotsState.LoggedUnavailableReason.clear();
+            return;
+        }
+
+        const ULONGLONG Now = GetTickCount64();
+        if (GNativeBotsState.LoggedUnavailableReason != Reason)
+        {
+            WriteNativeBotsLog("[Bots] native unavailable reason=%s", Reason);
+            GNativeBotsState.LoggedUnavailableReason = Reason;
+        }
+
+        if (GNativeBotsState.LastStateLogMs == 0 ||
+            Now >= GNativeBotsState.LastStateLogMs + 10000)
+        {
+            WriteNativeBotsLog("[Bots] alive=%d requested=%d spawned=%d failed=%d",
+                NativeBots::GAlive.load(std::memory_order_acquire), Requested, 0, 0);
+            GNativeBotsState.LastStateLogMs = Now;
+        }
+    }
+
+    void NativeBotsHandleException()
+    {
+        NativeBots::GStatus.store(static_cast<int>(NativeBots::EStatus::Unavailable),
+            std::memory_order_release);
+        NativeBots::GAlive.store(0, std::memory_order_release);
+        NativeBots::GRequested.store(0, std::memory_order_release);
+        NativeBots::GSpawned.store(0, std::memory_order_release);
+        NativeBots::GFailed.store(0, std::memory_order_release);
+
+        static ULONGLONG LastExceptionLogMs = 0;
+        const ULONGLONG Now = GetTickCount64();
+        if (FConfiguration::bPlayerBots.load(std::memory_order_acquire) &&
+            FConfiguration::bVerboseDiag.load(std::memory_order_acquire) &&
+            (LastExceptionLogMs == 0 || Now >= LastExceptionLogMs + 10000))
+        {
+            LastExceptionLogMs = Now;
+            WriteNativeBotsLog("[Bots] native unavailable reason=exception");
+        }
+    }
+}
+
+void NativeBots::GameThreadTick() noexcept
+{
+    __try
+    {
+        NativeBotsTickUnsafe();
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        NativeBotsHandleException();
+    }
 }

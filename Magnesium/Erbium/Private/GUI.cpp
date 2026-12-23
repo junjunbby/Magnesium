@@ -11,6 +11,7 @@
 #include "../Public/Configuration.h"
 #include "../Public/DiagLog.h"
 #include "../Public/BotTest.h"
+#include "../Public/NativeBots.h"
 #include "../Public/Events.h"
 #include "../Public/LateGame.h"
 #include "../Public/Misc.h"
@@ -4798,6 +4799,7 @@ void GUI::SafeZoneMapGameTick()
     AFortPlayerPawnAthena::TickPendingPlayerMapIcons();
     DiagLog::TickGameThread();
     BotTest::GameThreadTick();
+    NativeBots::GameThreadTick();
     LateGame::GameThreadTick();
 }
 
@@ -12534,6 +12536,25 @@ void GUI::Init()
             BeginSectionBody();
 
             AtomicCheckbox("Verbose Diag", FConfiguration::bVerboseDiag);
+            AtomicCheckbox("Player Bots", FConfiguration::bPlayerBots);
+            {
+                int BotCount = FConfiguration::BotCount.load(std::memory_order_acquire);
+                ImGui::PushItemWidth(Width);
+                if (ImGui::InputInt("Bot Count", &BotCount))
+                {
+                    BotCount = (std::max)(0, (std::min)(100, BotCount));
+                    FConfiguration::BotCount.store(BotCount, std::memory_order_release);
+                }
+                ImGui::PopItemWidth();
+            }
+            {
+                const int NativeBotStatus = NativeBots::GStatus.load(std::memory_order_acquire);
+                const ImVec4 StatusColor = NativeBotStatus == static_cast<int>(
+                        NativeBots::EStatus::Unavailable)
+                    ? ImVec4(1.f, 0.32f, 0.28f, 1.f)
+                    : ImVec4(0.62f, 0.64f, 0.68f, 1.f);
+                ImGui::TextColored(StatusColor, "%s", NativeBots::GetStatusText(NativeBotStatus));
+            }
 
             static std::string BotTestStatus;
             static std::chrono::high_resolution_clock::time_point BotTestStatusTime{};
