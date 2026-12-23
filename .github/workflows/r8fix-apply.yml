@@ -1,0 +1,31 @@
+name: r8fix-apply
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply R8 fix
+        run: |
+          base64 -d .github/r8fix.patch.b64 | gunzip > .github/r8fix.patch
+          wc -c .github/r8fix.patch
+          git apply --whitespace=nowarn .github/r8fix.patch
+          rm -f .github/r8fix.patch.b64 .github/workflows/r8fix-apply.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Magnesium/FortniteGame/Private/FortGameMode.cpp
+          git add -A .github/r8fix.patch.b64 .github/workflows/r8fix-apply.yml
+          if git diff --cached --quiet; then
+            echo "No changes to commit"
+            exit 0
+          fi
+          git commit -m "R8 fix: MSVC transform assignment"
+          git push
