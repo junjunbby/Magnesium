@@ -13657,7 +13657,7 @@ namespace
         if (Due.empty())
             return;
 
-        TArray<AActor*> Pawns = UGameplayStatics::GetAllActorsOfClass(World, APawn::StaticClass());
+        TArray<AActor*> Pawns = UGameplayStatics::GetAllActorsOfClass(World, AActor::StaticClass());
         for (const FVerifyEntry& Entry : Due)
         {
             bool bFound = false;
