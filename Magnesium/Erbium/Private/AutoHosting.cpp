@@ -737,6 +737,13 @@ namespace AutoHosting
                 { "bot_count", FConfiguration::BotCount.load(std::memory_order_acquire) }
             };
 
+            Preferences["world"] = {
+                { "bosses", {
+                    { "enabled", FConfiguration::bSpawnBosses.load(std::memory_order_acquire) },
+                    { "count", FConfiguration::BossCount.load(std::memory_order_acquire) }
+                } }
+            };
+
             Preferences["trickshot"] = {
                 { "save_and_track_spawned_objects", FConfiguration::bSaveAndTrackSpawnedObjects.load(std::memory_order_acquire) },
                 { "save_waypoints", FConfiguration::bSaveWaypoints.load(std::memory_order_acquire) },
@@ -837,6 +844,15 @@ namespace AutoHosting
             Gameplay["siphon_animation"] = FConfiguration::SiphonAnimType.load(
                     std::memory_order_acquire);
             Gameplay["dbno"] = FConfiguration::bEnableDBNO.load(std::memory_order_acquire);
+
+            auto& World = GStoredPreferences["world"];
+            if (!World.is_object())
+                World = nlohmann::json::object();
+            auto& Bosses = World["bosses"];
+            if (!Bosses.is_object())
+                Bosses = nlohmann::json::object();
+            Bosses["enabled"] = FConfiguration::bSpawnBosses.load(std::memory_order_acquire);
+            Bosses["count"] = ClampValue(FConfiguration::BossCount.load(std::memory_order_acquire), 0, 5);
 
             auto& Trickshot = GStoredPreferences["trickshot"];
             if (!Trickshot.is_object())
@@ -1136,6 +1152,13 @@ namespace AutoHosting
             FConfiguration::BotCount.store(ClampValue(ReadInt(Bots, "bot_count", 0), 0, 100),
                 std::memory_order_release);
 
+            const auto& World = ReadObject(Preferences, "world");
+            const auto& Bosses = ReadObject(World, "bosses");
+            FConfiguration::bSpawnBosses.store(ReadBool(Bosses, "enabled", false),
+                std::memory_order_release);
+            FConfiguration::BossCount.store(ClampValue(ReadInt(Bosses, "count", 0), 0, 5),
+                std::memory_order_release);
+
             const auto& Trickshot = ReadObject(Preferences, "trickshot");
             FConfiguration::bSaveAndTrackSpawnedObjects.store(ReadBool(Trickshot,
                     "save_and_track_spawned_objects", true), std::memory_order_release);
@@ -1364,6 +1387,8 @@ namespace AutoHosting
         FConfiguration::JoinerEmote.clear();
         FConfiguration::bPlayerBots.store(false, std::memory_order_release);
         FConfiguration::BotCount.store(0, std::memory_order_release);
+        FConfiguration::bSpawnBosses.store(false, std::memory_order_release);
+        FConfiguration::BossCount.store(0, std::memory_order_release);
         FConfiguration::bAutoDump.store(false, std::memory_order_release);
         FConfiguration::PublishLegacyCustomSafeZone(FCustomSafeZoneNode{});
         GUI::RestoreNormalizedSafeZoneSelection(false, 0.5f, 0.5f);

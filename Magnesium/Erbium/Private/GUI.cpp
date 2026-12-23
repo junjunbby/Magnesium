@@ -12,6 +12,7 @@
 #include "../Public/DiagLog.h"
 #include "../Public/BotTest.h"
 #include "../Public/NativeBots.h"
+#include "../Public/Bosses.h"
 #include "../Public/Events.h"
 #include "../Public/LateGame.h"
 #include "../Public/Misc.h"
@@ -4800,6 +4801,7 @@ void GUI::SafeZoneMapGameTick()
     DiagLog::TickGameThread();
     BotTest::GameThreadTick();
     NativeBots::GameThreadTick();
+    Bosses::GameThreadTick();
     LateGame::GameThreadTick();
 }
 
@@ -12661,6 +12663,35 @@ void GUI::Init()
                 {
                     BotTestStatus.clear();
                 }
+            }
+
+            SectionHeader("Living World", SectionWidth);
+            BeginSectionBody();
+
+            AtomicCheckbox("Spawn Bosses", FConfiguration::bSpawnBosses);
+            {
+                int BossCount = FConfiguration::BossCount.load(std::memory_order_acquire);
+                ImGui::PushItemWidth(Width);
+                if (ImGui::InputInt("Boss Count", &BossCount))
+                {
+                    BossCount = (std::max)(0, (std::min)(5, BossCount));
+                    FConfiguration::BossCount.store(BossCount, std::memory_order_release);
+                }
+                ImGui::PopItemWidth();
+            }
+            {
+                const int BossStatus = Bosses::GStatus.load(std::memory_order_acquire);
+                const bool bBossProblem = BossStatus == static_cast<int>(Bosses::EStatus::Unavailable) ||
+                    BossStatus == static_cast<int>(Bosses::EStatus::Failed);
+                const ImVec4 StatusColor = bBossProblem
+                    ? ImVec4(1.f, 0.32f, 0.28f, 1.f)
+                    : (BossStatus == static_cast<int>(Bosses::EStatus::Active)
+                        ? ImVec4(0.35f, 0.90f, 0.45f, 1.f)
+                        : ImVec4(0.62f, 0.64f, 0.68f, 1.f));
+                ImGui::TextColored(StatusColor, "%s (%d/%d)",
+                    Bosses::GetStatusText(BossStatus),
+                    Bosses::GSpawned.load(std::memory_order_acquire),
+                    Bosses::GRequested.load(std::memory_order_acquire));
             }
 
             EndSectionBody();

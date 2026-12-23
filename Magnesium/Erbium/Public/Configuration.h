@@ -171,6 +171,10 @@ struct FConfiguration
     static inline std::atomic_bool UseCustomBotNames{ false };
     static inline std::atomic_bool bPlayerBots{ false };
     static inline std::atomic_int BotCount{ 0 };
+
+    // R11: Living World bosses (Oscar, Nisha, Montague, Valeria, Peter Griffin).
+    static inline std::atomic_bool bSpawnBosses{ false };
+    static inline std::atomic_int BossCount{ 0 };
     static inline std::atomic_int BotHealth{ 21 };
     static inline std::atomic_int BotShield{ 21 };
     static inline std::atomic_bool bHasPickaxe{ true };
