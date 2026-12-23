@@ -12,6 +12,7 @@
 #include "../../Erbium/Public/Configuration.h"
 #include "../../Erbium/Public/DiagLog.h"
 #include "../../Erbium/Public/BotTest.h"
+#include "../../Erbium/Public/NativeBots.h"
 #include "../Public/FortLootPackage.h"
 #include "../../Erbium/Public/Events.h"
 #include "../../Erbium/Public/LateGame.h"
@@ -28220,6 +28221,9 @@ namespace BotTest
                     ++Removed;
                 }
                 GGuiButtonSpawnedBotControllers.clear();
+
+                const int NativeRemoved = NativeBots::ClearNativeBotsOnGameThread();
+                Removed += NativeRemoved;
 
                 if (Removed > 0)
                 {

@@ -12549,10 +12549,14 @@ void GUI::Init()
             }
             {
                 const int NativeBotStatus = NativeBots::GStatus.load(std::memory_order_acquire);
-                const ImVec4 StatusColor = NativeBotStatus == static_cast<int>(
-                        NativeBots::EStatus::Unavailable)
+                const bool bNativeBotProblem = NativeBotStatus == static_cast<int>(
+                        NativeBots::EStatus::Unavailable) ||
+                    NativeBotStatus == static_cast<int>(NativeBots::EStatus::Failed);
+                const ImVec4 StatusColor = bNativeBotProblem
                     ? ImVec4(1.f, 0.32f, 0.28f, 1.f)
-                    : ImVec4(0.62f, 0.64f, 0.68f, 1.f);
+                    : (NativeBotStatus == static_cast<int>(NativeBots::EStatus::Active)
+                        ? ImVec4(0.35f, 0.90f, 0.45f, 1.f)
+                        : ImVec4(0.62f, 0.64f, 0.68f, 1.f));
                 ImGui::TextColored(StatusColor, "%s", NativeBots::GetStatusText(NativeBotStatus));
             }
 

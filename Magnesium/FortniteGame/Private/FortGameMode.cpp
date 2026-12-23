@@ -9041,16 +9041,30 @@ namespace
         UWorld* World = nullptr;
         UObject* GameState = nullptr;
         ULONGLONG LastStateLogMs = 0;
+        ULONGLONG LastTickLogMs = 0;
+        ULONGLONG NextAttemptMs = 0;
         std::string LoggedUnavailableReason;
         bool bDiscoveryDone = false;
         bool bSpawnAttemptDone = false;
         FBotSdkSpawnCandidate SpawnCandidate;
+        int Spawned = 0;
+        int Failed = 0;
+        int Streak = 0;
+        bool bFailedTerminal = false;
+        bool bIdentityBaselineDone = false;
+        bool bIdentityGapLogged = false;
+        int NameCounter = 0;
+        bool bCustomizationScanDone = false;
+        bool bComponentScanDone = false;
+        UObject* BotCustomizationData = nullptr;
+        UObject* ComponentList = nullptr;
+        std::unordered_set<AFortPlayerStateAthena*> KnownBotStates;
     };
 
     FNativeBotsRuntimeState GNativeBotsState;
 
-    // R8 activates the wrapper-driven direct spawn path here.
-    constexpr bool kBotSdkDirectSpawnEnabled = false;
+    // R8: staggered direct spawn (1/s, max BotCount, stop after 5 failures).
+    constexpr bool kBotSdkDirectSpawnEnabled = true;
 
     struct FBotSdkLayoutState
     {
@@ -9068,10 +9082,42 @@ namespace
     void ResetNativeBotsMatchState()
     {
         GNativeBotsState.LastStateLogMs = 0;
+        GNativeBotsState.LastTickLogMs = 0;
+        GNativeBotsState.NextAttemptMs = 0;
         GNativeBotsState.LoggedUnavailableReason.clear();
         GNativeBotsState.bDiscoveryDone = false;
         GNativeBotsState.bSpawnAttemptDone = false;
         GNativeBotsState.SpawnCandidate.Reset();
+        GNativeBotsState.Spawned = 0;
+        GNativeBotsState.Failed = 0;
+        GNativeBotsState.Streak = 0;
+        GNativeBotsState.bFailedTerminal = false;
+        GNativeBotsState.bIdentityBaselineDone = false;
+        GNativeBotsState.bIdentityGapLogged = false;
+        GNativeBotsState.NameCounter = 0;
+        GNativeBotsState.bCustomizationScanDone = false;
+        GNativeBotsState.bComponentScanDone = false;
+        GNativeBotsState.BotCustomizationData = nullptr;
+        GNativeBotsState.ComponentList = nullptr;
+        GNativeBotsState.KnownBotStates.clear();
+        NativeBots::GStreak.store(0, std::memory_order_release);
+    }
+
+    void WriteNativeBotsEventLog(const char* Format, ...)
+    {
+        if (!FConfiguration::bPlayerBots.load(std::memory_order_acquire))
+            return;
+
+        char Line[900]{};
+        va_list Args;
+        va_start(Args, Format);
+        vsnprintf_s(Line, sizeof(Line), _TRUNCATE, Format, Args);
+        va_end(Args);
+        if (!Line[0])
+            return;
+
+        SDK::DbgLog("%s\n", Line);
+        DiagLog::WriteLine("%s", Line);
     }
 
     void WriteNativeBotsLog(const char* Format, ...)
@@ -9097,7 +9143,7 @@ namespace
     void LogBotSdkLayoutMismatch(const char* ClassName, const char* FieldName,
         uint32 Expected, uint32 Real)
     {
-        WriteNativeBotsLog("[BotSDK] layout mismatch class=%s field=%s expected=0x%X real=0x%X",
+        WriteNativeBotsEventLog("[BotSDK] layout mismatch class=%s field=%s expected=0x%X real=0x%X",
             ClassName ? ClassName : "<none>", FieldName ? FieldName : "<none>",
             Expected, Real);
     }
@@ -9215,7 +9261,7 @@ namespace
                 MarkClassFailed(Rule.ClassName);
         }
 
-        WriteNativeBotsLog(
+        WriteNativeBotsEventLog(
             "[BotSDK] layout check manager=%d system=%d spawner=%d controller=%d playerstate=%d world_ai=%d",
             OutState.bManagerOk ? 1 : 0, OutState.bSystemOk ? 1 : 0,
             OutState.bSpawnerOk ? 1 : 0, OutState.bControllerOk ? 1 : 0,
@@ -9288,6 +9334,7 @@ namespace
         return ContainsAsciiInsensitive(Name, "AISystem") ||
             ContainsAsciiInsensitive(Name, "AISpawner") ||
             ContainsAsciiInsensitive(Name, "BotManager") ||
+            ContainsAsciiInsensitive(Name, "PlayerBots") ||
             ContainsAsciiInsensitive(Name, "Phoebe");
     }
 
@@ -9717,13 +9764,13 @@ namespace
                 WriteNativeBotsLog("[BotSDK] class=%s dump=failed reason=exception",
                     ClassName.c_str());
             }
-            if (TryBuildWrapperSpawnCandidate(BotManager, Context.Candidate))
+            FBotSdkSpawnCandidate WrapperCandidate;
+            if (TryBuildWrapperSpawnCandidate(BotManager, WrapperCandidate))
             {
-                WriteNativeBotsLog("[BotSDK] spawn candidate source=wrapper fn=%s class=%s object=%s",
-                    Context.Candidate.FunctionName.c_str(),
-                    Context.Candidate.ClassName.c_str(), ObjectName.c_str());
+                WriteNativeBotsLog("[BotSDK] wrapper candidate fn=%s class=%s object=%s",
+                    WrapperCandidate.FunctionName.c_str(),
+                    WrapperCandidate.ClassName.c_str(), ObjectName.c_str());
             }
-            CheckBotSpawnCandidate(BotManager, ClassName, Context);
         }
         else
         {
@@ -9796,6 +9843,8 @@ namespace
                 continue;
             if (!Context.MatchedClasses.contains(Object->Class))
                 continue;
+            if (Object == BotManager)
+                continue;
 
             const std::string ObjectName = SafeSdkName(Object->Name);
             const std::string ClassName = GetSdkClassName(Object->Class);
@@ -9864,6 +9913,7 @@ namespace
         }
     }
 
+#if 0
     bool PrepareBotSpawnParams(const UFunction* Function, UWorld* World, UObject* GameMode,
         UObject* GameState, UObject* BotManager, std::vector<uint8>& OutBuffer,
         std::string& OutReason)
@@ -10178,6 +10228,1226 @@ namespace
             LastExceptionLogMs = Now;
             WriteNativeBotsLog("[Bots] native unavailable reason=exception");
         }
+    }
+#endif
+
+    struct FBotSpawnReturnParam
+    {
+        uint32 Offset = 0;
+        uint32 Size = 0;
+        uint64 Flags = 0;
+        bool bFound = false;
+    };
+
+    struct FBotSpawnInvocationContext
+    {
+        UWorld* World = nullptr;
+        UObject* GameMode = nullptr;
+        UObject* GameState = nullptr;
+        UObject* BotManager = nullptr;
+        UObject* Spawner = nullptr;
+        UObject* BotCustomizationData = nullptr;
+        UObject* ComponentList = nullptr;
+        AActor* HostController = nullptr;
+        AActor* HostPawn = nullptr;
+        const UClass* ActorClass = nullptr;
+        FVector SpawnLocation{};
+        FRotator SpawnRotation{};
+    };
+
+    std::string LowerAscii(std::string Value)
+    {
+        for (char& Character : Value)
+            Character = static_cast<char>(std::tolower(static_cast<unsigned char>(Character)));
+        return Value;
+    }
+
+    bool WriteVectorParam(uint8* Dest, uint32 Size, const FVector& Value)
+    {
+        if (!Dest)
+            return false;
+        if (Size == 0x18)
+        {
+            const double X = Value.X, Y = Value.Y, Z = Value.Z;
+            std::memcpy(Dest, &X, sizeof(double));
+            std::memcpy(Dest + 8, &Y, sizeof(double));
+            std::memcpy(Dest + 16, &Z, sizeof(double));
+            return true;
+        }
+        if (Size == 0x0c)
+        {
+            const float X = static_cast<float>(Value.X), Y = static_cast<float>(Value.Y),
+                Z = static_cast<float>(Value.Z);
+            std::memcpy(Dest, &X, sizeof(float));
+            std::memcpy(Dest + 4, &Y, sizeof(float));
+            std::memcpy(Dest + 8, &Z, sizeof(float));
+            return true;
+        }
+        return false;
+    }
+
+    bool WriteRotatorParam(uint8* Dest, uint32 Size, const FRotator& Value)
+    {
+        if (!Dest)
+            return false;
+        if (Size == 0x18)
+        {
+            const double Pitch = Value.Pitch, Yaw = Value.Yaw, Roll = Value.Roll;
+            std::memcpy(Dest, &Pitch, sizeof(double));
+            std::memcpy(Dest + 8, &Yaw, sizeof(double));
+            std::memcpy(Dest + 16, &Roll, sizeof(double));
+            return true;
+        }
+        if (Size == 0x0c)
+        {
+            const float Pitch = static_cast<float>(Value.Pitch), Yaw = static_cast<float>(Value.Yaw),
+                Roll = static_cast<float>(Value.Roll);
+            std::memcpy(Dest, &Pitch, sizeof(float));
+            std::memcpy(Dest + 4, &Yaw, sizeof(float));
+            std::memcpy(Dest + 8, &Roll, sizeof(float));
+            return true;
+        }
+        return false;
+    }
+
+    bool WriteTransformParam(uint8* Dest, uint32 Size, const FVector& Location,
+        const FRotator& Rotation)
+    {
+        if (!Dest)
+            return false;
+        FRotator RotCopy = Rotation;
+        FQuat RotationQuat = RotCopy;
+        FTransform Transform(Location, RotationQuat, FVector(1.0, 1.0, 1.0));
+        const uint32 TransformSize = static_cast<uint32>(Transform.Size());
+        if (Size < TransformSize || TransformSize > 0x100)
+            return false;
+        std::memcpy(Dest, &Transform, TransformSize);
+        return true;
+    }
+
+    bool PrepareBotSpawnParams(const UFunction* Function,
+        const FBotSpawnInvocationContext& Context, std::vector<uint8>& OutBuffer,
+        FBotSpawnReturnParam& OutReturn, std::string& OutReason)
+    {
+        OutReason.clear();
+        OutReturn = FBotSpawnReturnParam();
+        if (!Function)
+        {
+            OutReason = "function_missing";
+            return false;
+        }
+
+        auto Params = Function->GetParamsNamed();
+        if (Params.Size == 0)
+            return true;
+        if (Params.Size > 0x400 || Params.NameOffsetMap.size() > 32)
+        {
+            OutReason = "params_too_large";
+            return false;
+        }
+
+        OutBuffer.assign(Params.Size, 0);
+        constexpr uint64 CPF_Parm = 0x80;
+        constexpr uint64 CPF_OutParm = 0x100;
+        constexpr uint64 CPF_ReturnParm = 0x400;
+        constexpr uint64 CPF_ReferenceParm = 0x8000000;
+
+        for (const auto& Param : Params.NameOffsetMap)
+        {
+            if (!(Param.PropertyFlags & CPF_Parm))
+                continue;
+            if (Param.Offset > Params.Size || Param.ElementSize > Params.Size - Param.Offset)
+            {
+                OutReason = "bad_param_layout";
+                return false;
+            }
+            if (Param.PropertyFlags & CPF_ReturnParm)
+            {
+                OutReturn.bFound = true;
+                OutReturn.Offset = Param.Offset;
+                OutReturn.Size = Param.ElementSize;
+                OutReturn.Flags = Param.PropertyFlags;
+                continue;
+            }
+            if ((Param.PropertyFlags & CPF_OutParm) && !(Param.PropertyFlags & CPF_ReferenceParm))
+                continue;
+
+            const std::string Name = Param.Name.c_str();
+            const std::string Lower = LowerAscii(Name);
+            uint8* Dest = OutBuffer.data() + Param.Offset;
+
+            if (Param.ElementSize == sizeof(void*))
+            {
+                void* Value = nullptr;
+                if (Lower.find("component") != std::string::npos ||
+                    Lower.find("spawnerdata") != std::string::npos)
+                {
+                    if (!Context.ComponentList)
+                    {
+                        OutReason = "component_list_missing";
+                        return false;
+                    }
+                    Value = Context.ComponentList;
+                }
+                else if (Lower.find("class") != std::string::npos)
+                    Value = const_cast<UClass*>(Context.ActorClass);
+                else if (Lower.find("custom") != std::string::npos ||
+                    Lower.find("botdata") != std::string::npos ||
+                    Lower.find("data") != std::string::npos)
+                    Value = Context.BotCustomizationData;
+                else if (Lower.find("gamestate") != std::string::npos)
+                    Value = Context.GameState;
+                else if (Lower.find("gamemode") != std::string::npos)
+                    Value = Context.GameMode;
+                else if (Lower.find("botmanager") != std::string::npos ||
+                    Lower == "manager" || Lower.find("serverbot") != std::string::npos)
+                    Value = Context.BotManager;
+                else if (Lower.find("spawner") != std::string::npos)
+                    Value = Context.Spawner;
+                else if (Lower.find("world") != std::string::npos)
+                    Value = Context.World;
+                else if (Lower.find("controller") != std::string::npos ||
+                    Lower.find("instigator") != std::string::npos ||
+                    Lower.find("owner") != std::string::npos ||
+                    Lower.find("requester") != std::string::npos ||
+                    Lower.find("player") != std::string::npos || Lower == "pc")
+                    Value = Context.HostController;
+                else if (Lower.find("pawn") != std::string::npos)
+                    Value = Context.HostPawn;
+                // Unknown pointer parameters (callbacks/delegates/optional) stay null.
+                std::memcpy(Dest, &Value, sizeof(void*));
+                continue;
+            }
+
+            if (Lower.find("transform") != std::string::npos &&
+                (Param.ElementSize == 0x60 || Param.ElementSize == 0x30))
+            {
+                if (!WriteTransformParam(Dest, Param.ElementSize, Context.SpawnLocation,
+                        Context.SpawnRotation))
+                {
+                    OutReason = "transform_write_failed:" + Name;
+                    return false;
+                }
+                continue;
+            }
+
+            if (Lower.find("location") != std::string::npos ||
+                Lower.find("position") != std::string::npos || Lower == "loc" ||
+                Lower.find("origin") != std::string::npos)
+            {
+                if (!WriteVectorParam(Dest, Param.ElementSize, Context.SpawnLocation))
+                {
+                    OutReason = "location_write_failed:" + Name;
+                    return false;
+                }
+                continue;
+            }
+
+            if (Lower.find("rotation") != std::string::npos ||
+                Lower.find("rotator") != std::string::npos || Lower == "rot" ||
+                Lower.find("facing") != std::string::npos)
+            {
+                if (!WriteRotatorParam(Dest, Param.ElementSize, Context.SpawnRotation))
+                {
+                    OutReason = "rotation_write_failed:" + Name;
+                    return false;
+                }
+                continue;
+            }
+
+            if (Param.ElementSize == 1)
+            {
+                uint8 Value = 0;
+                if (Lower.find("force") != std::string::npos ||
+                    Lower.find("urgent") != std::string::npos ||
+                    Lower.find("async") != std::string::npos ||
+                    Lower.find("enable") != std::string::npos)
+                    Value = 1;
+                *Dest = Value;
+                continue;
+            }
+
+            if (Param.ElementSize == 4)
+            {
+                int32 Value = 0;
+                if (Lower.find("count") != std::string::npos ||
+                    Lower.find("num") != std::string::npos ||
+                    Lower.find("amount") != std::string::npos ||
+                    Lower.find("number") != std::string::npos)
+                    Value = 1;
+                std::memcpy(Dest, &Value, sizeof(Value));
+                continue;
+            }
+
+            if (Param.ElementSize <= 0x400)
+            {
+                // Structs (runtime customization data, tags, small params) start zeroed.
+                continue;
+            }
+
+            OutReason = "unsupported_param:" + Name;
+            return false;
+        }
+        return true;
+    }
+
+    void CollectBotStates(AFortGameStateAthena* GameState,
+        std::vector<AFortPlayerStateAthena*>& OutStates)
+    {
+        OutStates.clear();
+        if (!IsSaneObject(reinterpret_cast<UObject*>(GameState)) ||
+            !GameState->HasPlayerArray())
+            return;
+        const int32 Count = GameState->PlayerArray.Num();
+        if (Count <= 0 || Count > 4096)
+            return;
+        for (int32 Index = 0; Index < Count; ++Index)
+        {
+            auto State = GameState->PlayerArray[Index];
+            if (IsSaneObject(reinterpret_cast<UObject*>(State)) &&
+                State->HasbIsABot() && State->bIsABot)
+                OutStates.push_back(State);
+        }
+    }
+
+    AFortPlayerStateAthena* FindNewBotState(AFortGameStateAthena* GameState,
+        const std::vector<AFortPlayerStateAthena*>& Before)
+    {
+        std::vector<AFortPlayerStateAthena*> After;
+        CollectBotStates(GameState, After);
+        for (auto State : After)
+        {
+            if (std::find(Before.begin(), Before.end(), State) == Before.end())
+                return State;
+        }
+        return nullptr;
+    }
+
+    UObject* ScanFirstObjectOfClass(const char* BaseClassName)
+    {
+        const UClass* BaseClass = SDK::FindClass(BaseClassName);
+        if (!BaseClass || !SDK::MemReadable(BaseClass, sizeof(UClass)))
+            return nullptr;
+        const UClass* ClassClass = UClass::StaticClass();
+        const int32 NumObjects = TUObjectArray::Num();
+        if (NumObjects <= 0 || NumObjects > 5000000)
+            return nullptr;
+        for (int32 Index = 0; Index < NumObjects; ++Index)
+        {
+            const FUObjectItem* Item = TUObjectArray::GetItemByIndex(Index);
+            if (!Item || (Item->GetFlags() & 0x20))
+                continue;
+            UObject* Object = const_cast<UObject*>(Item->GetObject());
+            if (!IsSaneObject(Object) || Object->IsDefaultObject() || !Object->Class)
+                continue;
+            if (ClassClass && Object->Class == ClassClass)
+                continue;
+            if (Object->Class->IsA(BaseClass))
+                return Object;
+        }
+        return nullptr;
+    }
+
+    UObject* GetBotCustomizationData(FNativeBotsRuntimeState& State)
+    {
+        if (State.bCustomizationScanDone)
+            return State.BotCustomizationData;
+        State.bCustomizationScanDone = true;
+        State.BotCustomizationData = ScanFirstObjectOfClass("FortAthenaAIBotCustomizationData");
+        if (!State.BotCustomizationData)
+        {
+            const UClass* Class = SDK::FindClass("FortAthenaAIBotCustomizationData");
+            if (Class && SDK::MemReadable(Class, sizeof(UClass)))
+                State.BotCustomizationData = const_cast<UObject*>(Class->GetDefaultObj());
+        }
+        return State.BotCustomizationData;
+    }
+
+    bool InvokeBotSpawnGuarded(UObject* Object, UFunction* Function, void* Params) noexcept
+    {
+        __try
+        {
+            Object->ProcessEvent(Function, Params);
+            return true;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            return false;
+        }
+    }
+
+    bool BuildCreateComponentParams(UFunction* Function, void* ClassArg, void* OuterArg,
+        std::vector<uint8>& OutBuffer, FBotSpawnReturnParam& OutReturn)
+    {
+        OutReturn = FBotSpawnReturnParam();
+        if (!Function)
+            return false;
+        auto Params = Function->GetParamsNamed();
+        if (Params.Size == 0 || Params.Size > 0x100 || Params.NameOffsetMap.size() > 8)
+            return false;
+        OutBuffer.assign(Params.Size, 0);
+        constexpr uint64 CPF_Parm = 0x80;
+        constexpr uint64 CPF_OutParm = 0x100;
+        constexpr uint64 CPF_ReturnParm = 0x400;
+        constexpr uint64 CPF_ReferenceParm = 0x8000000;
+        for (const auto& Param : Params.NameOffsetMap)
+        {
+            if (!(Param.PropertyFlags & CPF_Parm))
+                continue;
+            if (Param.Offset > Params.Size || Param.ElementSize > Params.Size - Param.Offset)
+                return false;
+            if (Param.PropertyFlags & CPF_ReturnParm)
+            {
+                OutReturn.bFound = true;
+                OutReturn.Offset = Param.Offset;
+                OutReturn.Size = Param.ElementSize;
+                OutReturn.Flags = Param.PropertyFlags;
+                continue;
+            }
+            if ((Param.PropertyFlags & CPF_OutParm) && !(Param.PropertyFlags & CPF_ReferenceParm))
+                continue;
+            if (Param.ElementSize != sizeof(void*))
+                continue;
+            const std::string Lower = LowerAscii(std::string(Param.Name.c_str()));
+            void* Value = nullptr;
+            if (Lower.find("class") != std::string::npos ||
+                Lower.find("spawnerdata") != std::string::npos)
+                Value = ClassArg;
+            else if (Lower.find("outer") != std::string::npos ||
+                Lower.find("world") != std::string::npos ||
+                Lower.find("object") != std::string::npos)
+                Value = OuterArg;
+            std::memcpy(OutBuffer.data() + Param.Offset, &Value, sizeof(void*));
+        }
+        return true;
+    }
+
+    UObject* GetAISpawnerComponentList(FNativeBotsRuntimeState& State, UWorld* World)
+    {
+        if (State.bComponentScanDone)
+            return State.ComponentList;
+        State.bComponentScanDone = true;
+        State.ComponentList = ScanFirstObjectOfClass("FortAthenaAISpawnerDataComponentList");
+        if (State.ComponentList)
+            return State.ComponentList;
+
+        const UClass* ComponentListClass = SDK::FindClass("FortAthenaAISpawnerDataComponentList");
+        if (!ComponentListClass || !SDK::MemReadable(ComponentListClass, sizeof(UClass)))
+            return nullptr;
+
+        UObject* SpawnerData = nullptr;
+        const UClass* SpawnerDataBase = SDK::FindClass("FortAthenaAIBotSpawnerData");
+        if (!SpawnerDataBase || !SDK::MemReadable(SpawnerDataBase, sizeof(UClass)))
+            SpawnerDataBase = SDK::FindClass("FortAthenaAISpawnerData");
+        if (SpawnerDataBase && SDK::MemReadable(SpawnerDataBase, sizeof(UClass)))
+        {
+            const UClass* ClassClass = UClass::StaticClass();
+            const int32 NumObjects = TUObjectArray::Num();
+            if (NumObjects > 0 && NumObjects <= 5000000)
+            {
+                for (int32 Index = 0; Index < NumObjects; ++Index)
+                {
+                    const FUObjectItem* Item = TUObjectArray::GetItemByIndex(Index);
+                    if (!Item || (Item->GetFlags() & 0x20))
+                        continue;
+                    UObject* Object = const_cast<UObject*>(Item->GetObject());
+                    if (!IsSaneObject(Object) || Object->IsDefaultObject() || !Object->Class)
+                        continue;
+                    if (ClassClass && Object->Class == ClassClass)
+                        continue;
+                    if (Object->Class->IsA(SpawnerDataBase))
+                    {
+                        SpawnerData = Object;
+                        break;
+                    }
+                }
+            }
+        }
+        if (!SpawnerData && SpawnerDataBase)
+            SpawnerData = const_cast<UObject*>(SpawnerDataBase->GetDefaultObj());
+        if (!IsSaneObject(SpawnerData) || !SpawnerData->Class)
+            return nullptr;
+
+        UFunction* Function = SpawnerData->GetFunction("CreateComponentListFromClass");
+        std::vector<uint8> Buffer;
+        FBotSpawnReturnParam ReturnParam;
+        if (!BuildCreateComponentParams(Function,
+                const_cast<UClass*>(SpawnerData->Class), World, Buffer, ReturnParam))
+            return nullptr;
+        if (!InvokeBotSpawnGuarded(SpawnerData, Function,
+                Buffer.empty() ? nullptr : Buffer.data()))
+            return nullptr;
+        if (!ReturnParam.bFound || ReturnParam.Size != sizeof(void*) ||
+            ReturnParam.Offset > Buffer.size() ||
+            ReturnParam.Size > Buffer.size() - ReturnParam.Offset)
+            return nullptr;
+        void* Result = nullptr;
+        std::memcpy(&Result, Buffer.data() + ReturnParam.Offset, sizeof(void*));
+        UObject* ComponentList = reinterpret_cast<UObject*>(Result);
+        if (!IsSaneObject(ComponentList) || !ComponentList->Class ||
+            !ComponentList->Class->IsA(ComponentListClass))
+            return nullptr;
+        State.ComponentList = ComponentList;
+        return State.ComponentList;
+    }
+
+    bool InvokeSpawnFunction(UObject* Object, UFunction* Function,
+        const FBotSpawnInvocationContext& Context, const char* Path,
+        AFortGameStateAthena* GameState, std::string& OutReason)
+    {
+        if (!IsSaneObject(Object) || !IsSaneObject(reinterpret_cast<UObject*>(Function)))
+        {
+            OutReason = "invalid_function";
+            return false;
+        }
+
+        std::vector<uint8> ParamsBuffer;
+        FBotSpawnReturnParam ReturnParam;
+        std::string PrepareReason;
+        if (!PrepareBotSpawnParams(Function, Context, ParamsBuffer, ReturnParam, PrepareReason))
+        {
+            OutReason = PrepareReason.empty() ? "params_failed" : PrepareReason;
+            return false;
+        }
+
+        std::vector<AFortPlayerStateAthena*> BeforeStates;
+        CollectBotStates(GameState, BeforeStates);
+        AFortGameMode* GameMode = reinterpret_cast<AFortGameMode*>(Context.GameMode);
+        const int BeforeAlive = CountNativeAliveBots(GameMode, GameState);
+
+        if (!InvokeBotSpawnGuarded(Object, Function,
+                ParamsBuffer.empty() ? nullptr : ParamsBuffer.data()))
+        {
+            OutReason = "exception";
+            return false;
+        }
+
+        AFortPlayerStateAthena* NewState = FindNewBotState(GameState, BeforeStates);
+        const int AfterAlive = CountNativeAliveBots(GameMode, GameState);
+        bool bAccepted = NewState != nullptr || AfterAlive > BeforeAlive;
+        bool bQueued = false;
+
+        if (!bAccepted && ReturnParam.bFound && ReturnParam.Offset <= ParamsBuffer.size() &&
+            ReturnParam.Size <= ParamsBuffer.size() - ReturnParam.Offset)
+        {
+            const uint8* ReturnData = ParamsBuffer.data() + ReturnParam.Offset;
+            if (ReturnParam.Size == sizeof(void*))
+            {
+                void* ReturnValue = nullptr;
+                std::memcpy(&ReturnValue, ReturnData, sizeof(void*));
+                bAccepted = ReturnValue != nullptr;
+            }
+            else if (ReturnParam.Size == 1)
+            {
+                bAccepted = *ReturnData != 0;
+            }
+            else if (ReturnParam.Size == 4)
+            {
+                int32 ReturnValue = 0;
+                std::memcpy(&ReturnValue, ReturnData, sizeof(int32));
+                if (std::strcmp(Path, "spawner") == 0)
+                {
+                    bAccepted = ReturnValue >= 0;
+                    bQueued = bAccepted;
+                }
+                else
+                {
+                    bAccepted = ReturnValue != 0;
+                }
+            }
+        }
+
+        if (bAccepted)
+        {
+            OutReason = bQueued ? "queued" : "ok";
+            return true;
+        }
+
+        if (ReturnParam.bFound)
+            OutReason = "returned_zero";
+        else
+            OutReason = "no_bot_spawned";
+        return false;
+    }
+
+    AFortPlayerControllerAthena* FindHostController(UWorld* World, AFortGameMode* GameMode)
+    {
+        if (GameMode && GameMode->HasAlivePlayers())
+        {
+            for (auto Actor : GameMode->AlivePlayers)
+            {
+                if (!IsSaneObject(reinterpret_cast<UObject*>(Actor)))
+                    continue;
+                if (!Actor->IsA(AFortPlayerControllerAthena::StaticClass()))
+                    continue;
+                auto Controller = reinterpret_cast<AFortPlayerControllerAthena*>(Actor);
+                auto State = Controller->HasPlayerState() ? Controller->PlayerState : nullptr;
+                if (IsSaneObject(reinterpret_cast<UObject*>(State)) && State->HasbIsABot() &&
+                    State->bIsABot)
+                    continue;
+                return Controller;
+            }
+        }
+        if (World && IsSaneObject(World->NetDriver))
+        {
+            auto Driver = reinterpret_cast<UNetDriver*>(World->NetDriver);
+            if (Driver->HasClientConnections())
+            {
+                for (auto Connection : Driver->ClientConnections)
+                {
+                    if (IsSaneObject(reinterpret_cast<UObject*>(Connection)) &&
+                        IsSaneObject(reinterpret_cast<UObject*>(Connection->PlayerController)))
+                        return Connection->PlayerController;
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    AFortAthenaAIBotController* FindNativeBotController(AFortGameMode* GameMode,
+        AFortPlayerStateAthena* State)
+    {
+        if (!IsSaneObject(reinterpret_cast<UObject*>(State)))
+            return nullptr;
+        if (State->HasOwner() && IsSaneObject(reinterpret_cast<UObject*>(State->Owner)) &&
+            State->Owner->IsA(AFortAthenaAIBotController::StaticClass()))
+            return reinterpret_cast<AFortAthenaAIBotController*>(State->Owner);
+        if (GameMode && GameMode->HasAliveBots())
+        {
+            for (auto Actor : GameMode->AliveBots)
+            {
+                if (!IsSaneObject(reinterpret_cast<UObject*>(Actor)) ||
+                    !Actor->IsA(AFortAthenaAIBotController::StaticClass()))
+                    continue;
+                auto Controller = reinterpret_cast<AFortAthenaAIBotController*>(Actor);
+                if (Controller->HasPlayerState() &&
+                    reinterpret_cast<AActor*>(State) == Controller->PlayerState)
+                    return Controller;
+            }
+        }
+        return nullptr;
+    }
+
+    void ApplyBotIdentityUnsafe(AFortGameStateAthena* GameState, AFortGameMode* GameMode,
+        AFortPlayerControllerAthena* HostController, FNativeBotsRuntimeState& State)
+    {
+        if (!IsSaneObject(reinterpret_cast<UObject*>(GameState)) || !GameState->HasPlayerArray())
+            return;
+
+        if (!State.bIdentityBaselineDone)
+        {
+            State.bIdentityBaselineDone = true;
+            const int32 Count = GameState->PlayerArray.Num();
+            if (Count > 0 && Count <= 4096)
+            {
+                for (int32 Index = 0; Index < Count; ++Index)
+                {
+                    auto Existing = GameState->PlayerArray[Index];
+                    if (IsSaneObject(reinterpret_cast<UObject*>(Existing)) &&
+                        Existing->HasbIsABot() && Existing->bIsABot)
+                        State.KnownBotStates.insert(Existing);
+                }
+            }
+            return;
+        }
+
+        AFortPlayerStateAthena* HostState = nullptr;
+        if (HostController && HostController->HasPlayerState() &&
+            IsSaneObject(reinterpret_cast<UObject*>(HostController->PlayerState)))
+            HostState = HostController->PlayerState;
+
+        std::vector<AFortPlayerStateAthena*> NewBots;
+        const int32 Count = GameState->PlayerArray.Num();
+        if (Count <= 0 || Count > 4096)
+            return;
+        for (int32 Index = 0; Index < Count; ++Index)
+        {
+            auto PlayerState = GameState->PlayerArray[Index];
+            if (!IsSaneObject(reinterpret_cast<UObject*>(PlayerState)) ||
+                !PlayerState->HasbIsABot() || !PlayerState->bIsABot)
+                continue;
+            if (State.KnownBotStates.insert(PlayerState).second)
+                NewBots.push_back(PlayerState);
+        }
+
+        for (auto PlayerState : NewBots)
+        {
+            const bool bPlayerStateLayoutOk = GBotSdkLayoutState.bPlayerStateOk &&
+                GBotSdkLayoutState.bControllerOk;
+            if (bPlayerStateLayoutOk && PlayerState->HasTeamIndex() &&
+                PlayerState->HasSquadId())
+            {
+                const bool bHostTeamOk = HostState && HostState->HasTeamIndex() &&
+                    HostState->HasSquadId();
+                const bool bTeamUnset = PlayerState->TeamIndex == 0 || PlayerState->TeamIndex == 255;
+                if (bHostTeamOk && bTeamUnset)
+                {
+                    const uint8 OldTeam = PlayerState->TeamIndex;
+                    PlayerState->TeamIndex = HostState->TeamIndex;
+                    PlayerState->SquadId = HostState->SquadId;
+                    if (auto Function = PlayerState->GetFunction("OnRep_TeamIndex"))
+                        PlayerState->Call<void>(Function, OldTeam);
+                    if (auto Function = PlayerState->GetFunction("OnRep_SquadId"))
+                        PlayerState->Call<void>(Function);
+                    PlayerState->ForceNetUpdate();
+                    WriteNativeBotsEventLog(
+                        "[Bots] identity team=set team=%u squad=%u",
+                        static_cast<unsigned>(PlayerState->TeamIndex),
+                        static_cast<unsigned>(PlayerState->SquadId));
+                }
+                else if (!bHostTeamOk && bTeamUnset && !State.bIdentityGapLogged)
+                {
+                    State.bIdentityGapLogged = true;
+                    WriteNativeBotsEventLog(
+                        "[Bots] identity team=gap reason=host_team_missing");
+                }
+            }
+            else if (!bPlayerStateLayoutOk && !State.bIdentityGapLogged)
+            {
+                State.bIdentityGapLogged = true;
+                WriteNativeBotsEventLog("[Bots] identity team=gap reason=layout_mismatch");
+            }
+
+            const int BotNumber = ++State.NameCounter;
+            std::string Name;
+            if (FConfiguration::UseCustomBotNames.load(std::memory_order_acquire) &&
+                !FConfiguration::BotName.empty())
+            {
+                Name = FConfiguration::BotName;
+                while (!Name.empty() && Name.back() == ' ')
+                    Name.pop_back();
+                Name += " #" + std::to_string(BotNumber);
+            }
+            else
+            {
+                Name = "Bot " + std::to_string(BotNumber);
+            }
+            if (Name.size() > 48)
+                Name.resize(48);
+
+            auto Property = PlayerState->GetProperty("PlayerNamePrivate",
+                GUESS_PROP_FLAGS(FString));
+            bool bNameSet = false;
+            if (Property && SDK::MemReadable(Property, 0x40))
+            {
+                const uint32 PropertySize = GetFromOffset<uint32>(Property, Offsets::ElementSize);
+                const uint32 PropertyOffset = SDK::ReadPropertyOffset(
+                    GetFromOffset<uint32>(Property, Offsets::Offset_Internal));
+                const int32 ClassSize = PlayerState->Class
+                    ? PlayerState->Class->GetPropertiesSize() : 0;
+                if (PropertySize == sizeof(FString) && PropertyOffset != UINT32_MAX &&
+                    PropertyOffset < 0x10000 &&
+                    (ClassSize <= 0 || PropertyOffset + sizeof(FString) <=
+                        static_cast<uint32>(ClassSize)) &&
+                    SDK::MemReadable(reinterpret_cast<uint8*>(PlayerState) + PropertyOffset,
+                        sizeof(FString)))
+                {
+                    std::wstring WideName(Name.begin(), Name.end());
+                    FString NewName(WideName.c_str());
+                    auto Target = reinterpret_cast<FString*>(
+                        reinterpret_cast<uint8*>(PlayerState) + PropertyOffset);
+                    *Target = NewName;
+                    if (auto Function = PlayerState->GetFunction("OnRep_PlayerName"))
+                        PlayerState->ProcessEvent(Function, nullptr);
+                    PlayerState->ForceNetUpdate();
+                    bNameSet = true;
+                }
+            }
+            if (bNameSet)
+            {
+                WriteNativeBotsEventLog("[Bots] identity name=set");
+            }
+            else
+            {
+                WriteNativeBotsEventLog(
+                    "[Bots] identity name=gap reason=player_name_property_missing");
+            }
+        }
+    }
+
+    void ApplyBotIdentityGuarded(AFortGameStateAthena* GameState, AFortGameMode* GameMode,
+        AFortPlayerControllerAthena* HostController, FNativeBotsRuntimeState& State) noexcept
+    {
+        __try
+        {
+            ApplyBotIdentityUnsafe(GameState, GameMode, HostController, State);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            if (!State.bIdentityGapLogged)
+            {
+                State.bIdentityGapLogged = true;
+                WriteNativeBotsEventLog("[Bots] identity gap=failed reason=exception");
+            }
+        }
+    }
+
+    bool RunSpawnAttempt(UWorld* World, AFortGameMode* GameMode,
+        AFortGameStateAthena* GameState, UObject* BotManager,
+        AFortPlayerControllerAthena* HostController, FNativeBotsRuntimeState& State)
+    {
+        AActor* HostPawn = nullptr;
+        if (HostController)
+        {
+            if (HostController->HasMyFortPawn() &&
+                IsSaneObject(reinterpret_cast<UObject*>(HostController->MyFortPawn)))
+                HostPawn = reinterpret_cast<AActor*>(HostController->MyFortPawn);
+            else if (HostController->HasPawn() &&
+                IsSaneObject(reinterpret_cast<UObject*>(HostController->Pawn)))
+                HostPawn = reinterpret_cast<AActor*>(HostController->Pawn);
+        }
+
+        FVector BaseLocation{};
+        FRotator BaseRotation{};
+        if (HostPawn)
+        {
+            BaseLocation = HostPawn->K2_GetActorLocation();
+            BaseRotation = HostPawn->K2_GetActorRotation();
+        }
+        const int SpawnIndex = State.Spawned + State.Failed;
+        const double AngleDegrees = static_cast<double>((SpawnIndex % 24) * 15);
+        const double AngleRadians = AngleDegrees * 3.14159265358979323846 / 180.0;
+        const double Radius = 260.0 + static_cast<double>((SpawnIndex / 24) % 8) * 120.0;
+        const FVector SpawnLocation(BaseLocation.X + std::cos(AngleRadians) * Radius,
+            BaseLocation.Y + std::sin(AngleRadians) * Radius, BaseLocation.Z);
+        const FRotator SpawnRotation(0.0, AngleDegrees, 0.0);
+
+        FBotSpawnInvocationContext Context{};
+        Context.World = World;
+        Context.GameMode = reinterpret_cast<UObject*>(GameMode);
+        Context.GameState = reinterpret_cast<UObject*>(GameState);
+        Context.BotManager = BotManager;
+        Context.HostController = reinterpret_cast<AActor*>(HostController);
+        Context.HostPawn = HostPawn;
+        Context.ActorClass = GameMode && GameMode->HasDefaultPawnClass()
+            ? GameMode->DefaultPawnClass : nullptr;
+        Context.SpawnLocation = SpawnLocation;
+        Context.SpawnRotation = SpawnRotation;
+        Context.BotCustomizationData = GetBotCustomizationData(State);
+
+        // 1) Wrapper: UFortServerBotManagerAthena::SpawnBot
+        {
+            bool bOk = false;
+            std::string Reason;
+            if (!kBotSdkDirectSpawnEnabled)
+                Reason = "direct_spawn_disabled";
+            else if (!GBotSdkLayoutState.bManagerOk)
+                Reason = "layout_mismatch";
+            else if (!IsSaneObject(BotManager))
+                Reason = "server_bot_manager_missing";
+            else
+            {
+                FBotSdkSpawnCandidate Candidate;
+                if (!TryBuildWrapperSpawnCandidate(BotManager, Candidate))
+                    Reason = "spawnbot_function_missing";
+                else
+                    bOk = InvokeSpawnFunction(Candidate.Object, Candidate.Function, Context,
+                        "wrapper", GameState, Reason);
+            }
+            WriteNativeBotsEventLog("[Bots] path=wrapper result=%s reason=%s",
+                bOk ? "ok" : "failed", Reason.empty() ? "unknown" : Reason.c_str());
+            if (bOk)
+                return true;
+        }
+
+        // 2) UAthenaAISpawner::RequestSpawn
+        {
+            bool bOk = false;
+            std::string Reason;
+            if (!GBotSdkLayoutState.bSystemOk || !GBotSdkLayoutState.bSpawnerOk ||
+                !GBotSdkLayoutState.bWorldAISystemOk)
+                Reason = "layout_mismatch";
+            else
+            {
+                UAthenaAISystem* AISystem = GetWorldAthenaAISystem(World);
+                if (!IsSaneObject(reinterpret_cast<UObject*>(AISystem)))
+                    Reason = "ai_system_missing";
+                else
+                {
+                    UAthenaAISpawner* Spawner = AISystem->HasAISpawner()
+                        ? AISystem->AISpawner : nullptr;
+                    if (!IsSaneObject(reinterpret_cast<UObject*>(Spawner)))
+                        Reason = "ai_spawner_missing";
+                    else
+                    {
+                        UFunction* Function = Spawner->GetFunction("RequestSpawn");
+                        if (!IsSaneObject(reinterpret_cast<UObject*>(Function)))
+                            Reason = "requestspawn_function_missing";
+                        else
+                        {
+                            Context.Spawner = Spawner;
+                            Context.ComponentList = GetAISpawnerComponentList(State, World);
+                            bOk = InvokeSpawnFunction(Spawner, Function, Context, "spawner",
+                                GameState, Reason);
+                        }
+                    }
+                }
+            }
+            WriteNativeBotsEventLog("[Bots] path=spawner result=%s reason=%s",
+                bOk ? "ok" : "failed", Reason.empty() ? "unknown" : Reason.c_str());
+            if (bOk)
+                return true;
+        }
+
+        // 3) Reflection candidate
+        {
+            bool bOk = false;
+            std::string Reason;
+            if (!State.bDiscoveryDone)
+            {
+                State.bDiscoveryDone = true;
+                State.SpawnCandidate.Reset();
+                if (!RunBotSdkDiscovery(World, GameMode, GameState, BotManager, State))
+                {
+                    State.SpawnCandidate.Reset();
+                    Reason = "discovery_failed";
+                }
+            }
+            if (Reason.empty())
+            {
+                FBotSdkSpawnCandidate Candidate = State.SpawnCandidate;
+                if (!Candidate.IsValid() || !IsSaneObject(Candidate.Object) ||
+                    !IsSaneObject(reinterpret_cast<UObject*>(Candidate.Function)))
+                    Reason = "no_matching_function";
+                else
+                {
+                    Context.Spawner = nullptr;
+                    bOk = InvokeSpawnFunction(Candidate.Object, Candidate.Function, Context,
+                        "reflection", GameState, Reason);
+                }
+            }
+            WriteNativeBotsEventLog("[Bots] path=reflection result=%s reason=%s",
+                bOk ? "ok" : "failed", Reason.empty() ? "unknown" : Reason.c_str());
+            if (bOk)
+                return true;
+        }
+        return false;
+    }
+
+    void DestroyNativeActorOnce(AActor* Actor, std::unordered_set<AActor*>& Destroyed)
+    {
+        if (!Actor || !Destroyed.insert(Actor).second)
+            return;
+        if (!IsSaneObject(reinterpret_cast<UObject*>(Actor)))
+            return;
+        __try
+        {
+            Actor->K2_DestroyActor();
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+        }
+    }
+
+    int ClearNativeBotsUnsafe()
+    {
+        UWorld* World = UWorld::GetWorld();
+        AFortGameMode* GameMode = World && World->AuthorityGameMode
+            ? reinterpret_cast<AFortGameMode*>(World->AuthorityGameMode) : nullptr;
+        AFortGameStateAthena* GameState = World
+            ? reinterpret_cast<AFortGameStateAthena*>(World->GameState) : nullptr;
+        if (GameMode && GameMode->HasGameState() && GameMode->GameState)
+            GameState = GameMode->GameState;
+        if (!World || !GameMode || !GameState)
+            return 0;
+
+        int Removed = 0;
+        std::unordered_set<AActor*> DestroyedActors;
+        std::unordered_set<AActor*> HandledControllers;
+        std::unordered_set<AFortPlayerStateAthena*> CountedStates;
+        std::unordered_set<AActor*> PawnActors;
+
+        auto RemoveControllerFromArrays = [&](AActor* Controller, AFortPlayerStateAthena* State)
+        {
+            if (GameMode->HasAliveBots())
+            {
+                for (int32 Index = GameMode->AliveBots.Num() - 1; Index >= 0; --Index)
+                {
+                    if (GameMode->AliveBots[Index] == Controller)
+                        GameMode->AliveBots.Remove(Index);
+                }
+            }
+            if (GameMode->HasAlivePlayers())
+            {
+                for (int32 Index = GameMode->AlivePlayers.Num() - 1; Index >= 0; --Index)
+                {
+                    if (GameMode->AlivePlayers[Index] == Controller)
+                        GameMode->AlivePlayers.Remove(Index);
+                }
+            }
+            if (State && GameState->HasPlayerArray())
+            {
+                for (int32 Index = GameState->PlayerArray.Num() - 1; Index >= 0; --Index)
+                {
+                    if (GameState->PlayerArray[Index] == State)
+                        GameState->PlayerArray.Remove(Index);
+                }
+            }
+        };
+
+        auto DestroyNativeBot = [&](AFortPlayerStateAthena* State, AActor* Controller)
+        {
+            if (Controller)
+                HandledControllers.insert(Controller);
+            if (State && CountedStates.insert(State).second)
+                ++Removed;
+            else if (!State && Controller && DestroyedActors.insert(Controller).second)
+                ++Removed;
+
+            if (Controller && IsSaneObject(reinterpret_cast<UObject*>(Controller)) &&
+                Controller->IsA(AFortAthenaAIBotController::StaticClass()))
+            {
+                auto BotController = reinterpret_cast<AFortAthenaAIBotController*>(Controller);
+                if (BotController->HasPlayerBotPawn() && BotController->PlayerBotPawn)
+                {
+                    auto Pawn = BotController->PlayerBotPawn;
+                    if (PawnActors.insert(Pawn).second)
+                        DestroyNativeActorOnce(Pawn, DestroyedActors);
+                }
+                if (BotController->HasPawn() && BotController->Pawn)
+                {
+                    auto Pawn = BotController->Pawn;
+                    if (PawnActors.insert(Pawn).second)
+                        DestroyNativeActorOnce(Pawn, DestroyedActors);
+                }
+                if (BotController->HasPlayerState() && BotController->PlayerState)
+                {
+                    auto ControllerState = reinterpret_cast<AFortPlayerStateAthena*>(
+                        BotController->PlayerState);
+                    if (IsSaneObject(reinterpret_cast<UObject*>(ControllerState)))
+                    {
+                        if (!State)
+                            State = ControllerState;
+                        if (CountedStates.insert(State).second)
+                            ++Removed;
+                        DestroyNativeActorOnce(reinterpret_cast<AActor*>(State), DestroyedActors);
+                    }
+                }
+            }
+
+            if (State)
+                DestroyNativeActorOnce(reinterpret_cast<AActor*>(State), DestroyedActors);
+            if (Controller)
+                DestroyNativeActorOnce(Controller, DestroyedActors);
+            RemoveControllerFromArrays(Controller, State);
+        };
+
+        if (GameState->HasPlayerArray())
+        {
+            for (int32 Index = GameState->PlayerArray.Num() - 1; Index >= 0; --Index)
+            {
+                auto State = GameState->PlayerArray[Index];
+                if (!IsSaneObject(reinterpret_cast<UObject*>(State)) || !State->HasbIsABot() ||
+                    !State->bIsABot)
+                    continue;
+                AActor* Owner = State->HasOwner() ? State->Owner : nullptr;
+                if (Owner && IsSaneObject(reinterpret_cast<UObject*>(Owner)) &&
+                    Owner->IsA(AFortPlayerControllerAthena::StaticClass()))
+                    continue; // synthetic GUI bot is owned by BotTest cleanup
+                GameState->PlayerArray.Remove(Index);
+                auto Controller = FindNativeBotController(GameMode, State);
+                DestroyNativeBot(State, reinterpret_cast<AActor*>(Controller));
+            }
+        }
+
+        if (GameMode->HasAliveBots())
+        {
+            for (int32 Index = GameMode->AliveBots.Num() - 1; Index >= 0; --Index)
+            {
+                auto Actor = GameMode->AliveBots[Index];
+                if (!IsSaneObject(reinterpret_cast<UObject*>(Actor)) ||
+                    !Actor->IsA(AFortAthenaAIBotController::StaticClass()))
+                    continue;
+                if (HandledControllers.contains(Actor))
+                {
+                    GameMode->AliveBots.Remove(Index);
+                    continue;
+                }
+                GameMode->AliveBots.Remove(Index);
+                auto BotController = reinterpret_cast<AFortAthenaAIBotController*>(Actor);
+                AFortPlayerStateAthena* State = nullptr;
+                if (BotController->HasPlayerState() &&
+                    IsSaneObject(reinterpret_cast<UObject*>(BotController->PlayerState)) &&
+                    BotController->PlayerState->IsA(AFortPlayerStateAthena::StaticClass()))
+                    State = reinterpret_cast<AFortPlayerStateAthena*>(BotController->PlayerState);
+                if (State && GameState->HasPlayerArray())
+                {
+                    for (int32 PlayerIndex = GameState->PlayerArray.Num() - 1;
+                        PlayerIndex >= 0; --PlayerIndex)
+                    {
+                        if (GameState->PlayerArray[PlayerIndex] == State)
+                            GameState->PlayerArray.Remove(PlayerIndex);
+                    }
+                }
+                DestroyNativeBot(State, Actor);
+            }
+        }
+
+        UObject* BotManager = GameMode->HasServerBotManager() ? GameMode->ServerBotManager : nullptr;
+        if (IsSaneObject(BotManager) && BotManager->IsA(
+                UFortServerBotManagerAthena::StaticClass()))
+        {
+            auto Manager = reinterpret_cast<UFortServerBotManagerAthena*>(BotManager);
+            if (Manager->HasPlayerBots())
+                Manager->GetPlayerBots().Clear();
+            if (Manager->HasNoneAthenaParticipantBots())
+                Manager->GetNoneAthenaParticipantBots().Clear();
+            if (Manager->HasNonAthenaParticipantBots())
+                Manager->GetNonAthenaParticipantBots().Clear();
+        }
+
+        ResetNativeBotsMatchState();
+        NativeBots::GAlive.store(0, std::memory_order_release);
+        NativeBots::GRequested.store(0, std::memory_order_release);
+        NativeBots::GSpawned.store(0, std::memory_order_release);
+        NativeBots::GFailed.store(0, std::memory_order_release);
+        NativeBots::GStreak.store(0, std::memory_order_release);
+        return Removed;
+    }
+
+    void NativeBotsTickUnsafe()
+    {
+        if (!FConfiguration::bPlayerBots.load(std::memory_order_acquire))
+        {
+            NativeBots::GStatus.store(static_cast<int>(NativeBots::EStatus::Disabled),
+                std::memory_order_release);
+            NativeBots::GAlive.store(0, std::memory_order_release);
+            NativeBots::GRequested.store(0, std::memory_order_release);
+            NativeBots::GSpawned.store(0, std::memory_order_release);
+            NativeBots::GFailed.store(0, std::memory_order_release);
+            NativeBots::GStreak.store(0, std::memory_order_release);
+            ResetNativeBotsMatchState();
+            return;
+        }
+
+        RunBotSdkLayoutCheck();
+
+        UWorld* World = UWorld::GetWorld();
+        AFortGameMode* GameMode = World && World->AuthorityGameMode
+            ? reinterpret_cast<AFortGameMode*>(World->AuthorityGameMode) : nullptr;
+        AFortGameStateAthena* GameState = World
+            ? reinterpret_cast<AFortGameStateAthena*>(World->GameState) : nullptr;
+        if (GameMode && GameMode->HasGameState() && GameMode->GameState)
+            GameState = GameMode->GameState;
+
+        if (World != GNativeBotsState.World)
+        {
+            GNativeBotsState.World = World;
+            GNativeBotsState.GameState = nullptr;
+            ResetNativeBotsMatchState();
+        }
+
+        int Requested = FConfiguration::BotCount.load(std::memory_order_acquire);
+        if (Requested < 0)
+            Requested = 0;
+        if (Requested > 100)
+            Requested = 100;
+
+        if (!World || !GameMode || !GameState)
+        {
+            NativeBots::GStatus.store(static_cast<int>(NativeBots::EStatus::Unavailable),
+                std::memory_order_release);
+            NativeBots::GAlive.store(0, std::memory_order_release);
+            NativeBots::GRequested.store(Requested, std::memory_order_release);
+            NativeBots::GSpawned.store(GNativeBotsState.Spawned, std::memory_order_release);
+            NativeBots::GFailed.store(GNativeBotsState.Failed, std::memory_order_release);
+            NativeBots::GStreak.store(GNativeBotsState.Streak, std::memory_order_release);
+            return;
+        }
+
+        if (reinterpret_cast<UObject*>(GameState) != GNativeBotsState.GameState)
+        {
+            GNativeBotsState.GameState = reinterpret_cast<UObject*>(GameState);
+            ResetNativeBotsMatchState();
+        }
+
+        UObject* BotManager = GameMode->HasServerBotManager()
+            ? GameMode->ServerBotManager : nullptr;
+        auto HostController = FindHostController(World, GameMode);
+        const ULONGLONG Now = GetTickCount64();
+
+        ApplyBotIdentityGuarded(GameState, GameMode, HostController, GNativeBotsState);
+
+        int Alive = CountNativeAliveBots(GameMode, GameState);
+        if (!GNativeBotsState.bFailedTerminal && Requested > 0 &&
+            GNativeBotsState.Spawned < Requested && Alive < Requested &&
+            (GNativeBotsState.NextAttemptMs == 0 || Now >= GNativeBotsState.NextAttemptMs))
+        {
+            const bool bSpawned = RunSpawnAttempt(World, GameMode, GameState, BotManager,
+                HostController, GNativeBotsState);
+            GNativeBotsState.NextAttemptMs = Now + 1000;
+            if (bSpawned)
+            {
+                ++GNativeBotsState.Spawned;
+                GNativeBotsState.Streak = 0;
+                ApplyBotIdentityGuarded(GameState, GameMode, HostController, GNativeBotsState);
+            }
+            else
+            {
+                ++GNativeBotsState.Failed;
+                ++GNativeBotsState.Streak;
+                if (GNativeBotsState.Streak >= 5)
+                {
+                    GNativeBotsState.bFailedTerminal = true;
+                    WriteNativeBotsEventLog(
+                        "[Bots] status=failed reason=streak_limit failed=%d",
+                        GNativeBotsState.Failed);
+                }
+            }
+            Alive = CountNativeAliveBots(GameMode, GameState);
+        }
+
+        NativeBots::EStatus Status = NativeBots::EStatus::Active;
+        if (GNativeBotsState.bFailedTerminal)
+            Status = NativeBots::EStatus::Failed;
+        NativeBots::GStatus.store(static_cast<int>(Status), std::memory_order_release);
+        NativeBots::GAlive.store(Alive, std::memory_order_release);
+        NativeBots::GRequested.store(Requested, std::memory_order_release);
+        NativeBots::GSpawned.store(GNativeBotsState.Spawned, std::memory_order_release);
+        NativeBots::GFailed.store(GNativeBotsState.Failed, std::memory_order_release);
+        NativeBots::GStreak.store(GNativeBotsState.Streak, std::memory_order_release);
+
+        if (GNativeBotsState.LastTickLogMs == 0 ||
+            Now >= GNativeBotsState.LastTickLogMs + 1000)
+        {
+            WriteNativeBotsEventLog(
+                "[Bots] tick alive=%d requested=%d spawned=%d failed=%d streak=%d",
+                Alive, Requested, GNativeBotsState.Spawned, GNativeBotsState.Failed,
+                GNativeBotsState.Streak);
+            GNativeBotsState.LastTickLogMs = Now;
+        }
+    }
+
+    void NativeBotsHandleException()
+    {
+        NativeBots::GStatus.store(static_cast<int>(NativeBots::EStatus::Unavailable),
+            std::memory_order_release);
+        NativeBots::GAlive.store(0, std::memory_order_release);
+        NativeBots::GRequested.store(0, std::memory_order_release);
+        NativeBots::GSpawned.store(0, std::memory_order_release);
+        NativeBots::GFailed.store(0, std::memory_order_release);
+        NativeBots::GStreak.store(0, std::memory_order_release);
+
+        static ULONGLONG LastExceptionLogMs = 0;
+        const ULONGLONG Now = GetTickCount64();
+        if (FConfiguration::bPlayerBots.load(std::memory_order_acquire) &&
+            (LastExceptionLogMs == 0 || Now >= LastExceptionLogMs + 10000))
+        {
+            LastExceptionLogMs = Now;
+            WriteNativeBotsEventLog("[Bots] native unavailable reason=exception");
+        }
+    }
+}
+
+int NativeBots::ClearNativeBotsOnGameThread() noexcept
+{
+    __try
+    {
+        return ClearNativeBotsUnsafe();
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        return 0;
     }
 }
 
