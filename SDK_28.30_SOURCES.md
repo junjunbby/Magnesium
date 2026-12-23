@@ -1,9 +1,9 @@
 # Fortnite 28.30 (Chapter 5 Season 1) – Quellen für Bot-/Boss-SDK-Daten
 
-Stand: R16, 2026-12-23. Ziel-Build: `++Fortnite+Release-28.30-CL-31511038`
+Stand: R17, 2026-12-23. Ziel-Build: `++Fortnite+Release-28.30-CL-31511038`
 (Windows, UE 5.5, Release 2024-02-22).
 
-Diese Datei dokumentiert öffentliche Quellen für die in R12–R16 gesuchten
+Diese Datei dokumentiert öffentliche Quellen für die in R12–R17 gesuchten
 Signaturen und Offsets. Vertrauensgrad:
 
 - **belegt**: Quelle nennt den Build 28.30 / CL 31511038 und enthält die Angabe direkt.
@@ -380,14 +380,32 @@ im 28.30-Dump (`Fortnite-Release-28.30.zip`, `afa0e8f`).
   `0x110`, `PlayerBots` `0xcf8`, `NonAthenaParticipantBots` `0xd08`) sind in
   die Layout-Prüfung aufgenommen.
 
-### 6. Boss-Klassenpfade `BP_AIBSD_PaprikaBoss_*_C`
+### 6. R17: Boss-Pfade und Aufruf aus Velora R6
 
-- **Status 28.30: unbestätigt.**
-- Der 28.30-SDK-Dump enthält nur native Klassen; Blueprint-Klassen wie
-  `BP_AIBSD_PaprikaBoss_*_C` sind nicht enthalten. Eine öffentliche 28.30-Quelle
-  mit diesen Pfaden wurde nicht gefunden.
-- Die Pfade bleiben Laufzeit-Discovery; keine erwarteten Werte/Class-Paths
-  wurden fest verdrahtet.
+- **Status 28.30: Laufzeit ungeprüft.** Die Pfade sind nicht aus dem 28.30-Dump,
+  sondern wörtlich aus `junjunbby/Velora` (R6-Boss-Code in
+  `FortAthenaLivingWorldManager.cpp`) übernommen. Ob die Pakete in 28.30 sauber
+  laden, zeigt erst der Spieltest; Magnesium loggt jeden Lade- und Spawnfehler.
+- **Pfade (wörtlich aus Velora R6, `GetBossDefinition`)**:
+  - Oscar / Lavish_Lair: `/PaprikaBosses/SpawnerData/BengalBasher/BP_AIBSD_PaprikaBoss_BengalBasher.BP_AIBSD_PaprikaBoss_BengalBasher_C`
+  - Nisha / Fencing_Fields: `/PaprikaBosses/SpawnerData/CeremonialGuard/BP_AIBSD_PaprikaBoss_CeremonialGuard.BP_AIBSD_PaprikaBoss_CeremonialGuard_C`
+  - Montague / Grand_Glacier: `/PaprikaBosses/SpawnerData/DiamondHeart/BP_AIBSD_PaprikaBoss_DiamondHeart.BP_AIBSD_PaprikaBoss_DiamondHeart_C`
+  - Valeria / Reckless_Railways: `/PaprikaBosses/SpawnerData/MadameMoth/BP_AIBSD_PaprikaBoss_MadameMoth.BP_AIBSD_PaprikaBoss_MadameMoth_C`
+  - Peter Griffin / Snooty_Steppes: `/PaprikaBosses/SpawnerData/ZebraScramble/BP_AIBSD_PaprikaBoss_ZebraScramble.BP_AIBSD_PaprikaBoss_ZebraScramble_C`
+- **Aufruf (Velora R6)**:
+  - Klasse: `StaticLoadObject(UClass::StaticClass(), nullptr, ClassPath)`.
+  - Daraus: `UFortAthenaAISpawnerData::CreateComponentListFromClass(SpawnerDataClass, OuterObject)`.
+  - Spawn: `UAthenaAIServicePlayerBots::SpawnAI(FVector&, FRotator&, UFortAthenaAISpawnerDataComponentList*)`.
+  - Position: MapU/MapV mit `CenterX=8500`, `CenterY=508`, `AxisLength=149963`,
+    Karten-Trace (`LineTraceSingle`, `TraceTypeQuery7`, Z `30000` bis `-25000`,
+    `ImpactPoint.Z + 50`).
+  - Team: Velora schreibt kein Team selbst; es kommt aus der Component-List der
+    jeweiligen Spawner-Data-Klasse (darin enthaltene Affiliation-Komponente).
+- **Magnesium R17**: nutzt diese Pfade wörtlich, lädt per `SDK::StaticLoadObject`,
+  prüft die Klasse gegen `FortAthenaAISpawnerData`, baut die Component-List mit
+  dem R14-Helfer `BuildCreateFromClassParams` (`CreateComponentListFromClass`)
+  und spawnt über den R14-`SpawnAI`-Weg. Kein `TrySpawnEvent`.
+  Verifikation: Actor-Scan in der Welt, `[Bosses] verify name=... found=1|0`.
 
 ## Weitere geprüfte Quellen
 
@@ -427,9 +445,9 @@ im 28.30-Dump (`Fortnite-Release-28.30.zip`, `afa0e8f`).
   entsteht),
   `UFortServerBotManagerAthena::SpawnBot` (Klasse fehlt im 28.30-Dump),
   `UAthenaAISystem::PlayerBotManager` (im Dump nicht vorhanden) und die
-  Boss-Pfade `BP_AIBSD_PaprikaBoss_*_C` sowie ein Boss-Event
-  (`FDataTableRowHandle`/RowName) – R16 meldet dafür ehrlich
-  `unavailable reason=no_boss_event`.
+  Boss-Pfade `BP_AIBSD_PaprikaBoss_*_C` (R17 übernimmt sie wörtlich aus Velora
+  R6; ob sie in 28.30 laden, ist offen) sowie ein Boss-Event
+  (`FDataTableRowHandle`/RowName).
 - Für diese offenen Punkte bleibt JunJuns `Magnesium_BotSDK.txt` der belastbare
   Weg; die Laufzeitprüfung validiert weiterhin, statt zu raten.
 - Kein Spieltest möglich; Build-Prüfung über den Workflow.

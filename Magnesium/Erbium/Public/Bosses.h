@@ -2,11 +2,10 @@
 
 #include <atomic>
 
-// R16 Living World boss service state for the GUI and diagnostics.
-// The 28.30 dump confirms UFortAthenaLivingWorldManager, GetLivingWorldManager,
-// TrySpawnEvent and OnActorSpawned, but no boss event row or boss class.
-// Bosses therefore report unavailable reason=no_boss_event until a boss event
-// is confirmed. No spawn path is guessed.
+// R17 boss service state for the GUI and diagnostics.
+// Bosses use the five Velora R6 spawner-data class paths, StaticLoadObject,
+// CreateComponentListFromClass and UAthenaAIServicePlayerBots::SpawnAI.
+// No boss event and no guessed asset path is used.
 namespace Bosses
 {
     enum class EStatus : int
@@ -30,6 +29,13 @@ namespace Bosses
         Exception = 6,
         StreakLimit = 7,
         Unknown = 8,
+        BossClassMissing = 9,
+        BossClassInvalid = 10,
+        ComponentListFailed = 11,
+        SpawnFailed = 12,
+        VerifyFailed = 13,
+        ServiceMissing = 14,
+        LayoutMismatch = 15,
     };
 
     inline std::atomic_int GStatus{ static_cast<int>(EStatus::Disabled) };
@@ -57,6 +63,20 @@ namespace Bosses
             return "exception";
         case static_cast<int>(EReason::StreakLimit):
             return "streak_limit";
+        case static_cast<int>(EReason::BossClassMissing):
+            return "boss_class_missing";
+        case static_cast<int>(EReason::BossClassInvalid):
+            return "boss_class_invalid";
+        case static_cast<int>(EReason::ComponentListFailed):
+            return "component_list_failed";
+        case static_cast<int>(EReason::SpawnFailed):
+            return "spawn_failed";
+        case static_cast<int>(EReason::VerifyFailed):
+            return "verify_failed";
+        case static_cast<int>(EReason::ServiceMissing):
+            return "ai_service_missing";
+        case static_cast<int>(EReason::LayoutMismatch):
+            return "layout_mismatch";
         case static_cast<int>(EReason::Unknown):
             return "unknown";
         default:

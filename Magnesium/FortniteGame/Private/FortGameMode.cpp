@@ -11840,10 +11840,12 @@ namespace
     bool InvokeSpawnFunction(UObject* Object, UFunction* Function,
         const FBotSpawnInvocationContext& Context, const char* Path,
         AFortGameStateAthena* GameState, std::string& OutReason,
-        bool* OutBufferOk = nullptr)
+        bool* OutBufferOk = nullptr, void** OutReturnedObject = nullptr)
     {
         if (OutBufferOk)
             *OutBufferOk = false;
+        if (OutReturnedObject)
+            *OutReturnedObject = nullptr;
         if (!IsSaneObject(Object) || !IsSaneObject(reinterpret_cast<UObject*>(Function)))
         {
             OutReason = "invalid_function";
@@ -11898,6 +11900,8 @@ namespace
                 else
                 {
                     bAccepted = true;
+                    if (OutReturnedObject)
+                        *OutReturnedObject = ReturnValue;
                 }
             }
             else if (ReturnParam.Size == 1)
@@ -12944,18 +12948,21 @@ void NativeBots::GameThreadTick() noexcept
         NativeBotsHandleException();
     }
 }
-// R16: Living World bosses via the belegten 28.30 manager path.
-// Der Dump belegt UFortAthenaLivingWorldManager, GetLivingWorldManager,
-// TrySpawnEvent und OnActorSpawned, aber keine Boss-Event-Zeile
-// (FDataTableRowHandle) und keine Boss-Klasse. Deshalb wird der Managerweg
-// geprueft und danach ehrlich unavailable reason=no_boss_event gemeldet.
-// Es werden keine Blueprint-Pfade geraten und keine Event-Zeilen erfunden.
+// R17: Bosses via Velora R6 spawner-data classes and the belegten SpawnAI path.
+// Die fuenf Spawner-Data-Pfade und die Map-Koordinaten kommen woertlich aus
+// Velora R6 (FortAthenaLivingWorldManager.cpp). Magnesium laedt die Klasse per
+// StaticLoadObject, baut die Component-List mit CreateComponentListFromClass
+// (R14-Helfer) und spawnt ueber UAthenaAIServicePlayerBots::SpawnAI.
+// TrySpawnEvent wird nicht erzwungen. Nach dem Spawn wird der Actor in der Welt
+// gesucht: [Bosses] verify name=... found=1|0. Ohne Fund kein Erfolg.
 namespace
 {
     struct FBossDefinition
     {
         const wchar_t* Name;
         const wchar_t* Poi;
+        const wchar_t* ClassPath;
+        const wchar_t* PawnToken;
         double MapU;
         double MapV;
     };
@@ -12964,11 +12971,11 @@ namespace
     {
         static const FBossDefinition Definitions[] =
         {
-            { L"Oscar", L"Lavish_Lair", 0.475, 0.285 },
-            { L"Nisha", L"Fencing_Fields", 0.456, 0.682 },
-            { L"Montague", L"Grand_Glacier", 0.850, 0.470 },
-            { L"Valeria", L"Reckless_Railways", 0.685, 0.458 },
-            { L"Peter Griffin", L"Snooty_Steppes", 0.200, 0.778 },
+            { L"Oscar", L"Lavish_Lair", L"/PaprikaBosses/SpawnerData/BengalBasher/BP_AIBSD_PaprikaBoss_BengalBasher.BP_AIBSD_PaprikaBoss_BengalBasher_C", L"PaprikaBoss_BengalBasher", 0.475, 0.285 },
+            { L"Nisha", L"Fencing_Fields", L"/PaprikaBosses/SpawnerData/CeremonialGuard/BP_AIBSD_PaprikaBoss_CeremonialGuard.BP_AIBSD_PaprikaBoss_CeremonialGuard_C", L"PaprikaBoss_CeremonialGuard", 0.456, 0.682 },
+            { L"Montague", L"Grand_Glacier", L"/PaprikaBosses/SpawnerData/DiamondHeart/BP_AIBSD_PaprikaBoss_DiamondHeart.BP_AIBSD_PaprikaBoss_DiamondHeart_C", L"PaprikaBoss_DiamondHeart", 0.850, 0.470 },
+            { L"Valeria", L"Reckless_Railways", L"/PaprikaBosses/SpawnerData/MadameMoth/BP_AIBSD_PaprikaBoss_MadameMoth.BP_AIBSD_PaprikaBoss_MadameMoth_C", L"PaprikaBoss_MadameMoth", 0.685, 0.458 },
+            { L"Peter Griffin", L"Snooty_Steppes", L"/PaprikaBosses/SpawnerData/ZebraScramble/BP_AIBSD_PaprikaBoss_ZebraScramble.BP_AIBSD_PaprikaBoss_ZebraScramble_C", L"PaprikaBoss_ZebraScramble", 0.200, 0.778 },
         };
         if (Index < 0 || Index >= 5)
             Index = 0;
@@ -12986,6 +12993,8 @@ namespace
             Out.push_back(Character >= 0x20 && Character <= 0x7e
                 ? static_cast<char>(Character) : '?');
         }
+        if (Out.empty())
+            return "unknown";
         return BotReportSanitize(Out, 170);
     }
 
@@ -13020,6 +13029,20 @@ namespace
         DiagLog::WriteLine("%s", Line);
     }
 
+    void LivingWorldAddLine(const std::string& Line)
+    {
+        GBotReportState.LivingWorldLines.push_back(BotReportSanitize(Line, 185));
+    }
+
+    struct FBossPendingVerify
+    {
+        std::string BossName;
+        std::string PawnToken;
+        FVector Location{};
+        ULONGLONG VerifyAtMs = 0;
+        UObject* ReturnedObject = nullptr;
+    };
+
     struct FBossRuntimeState
     {
         UWorld* World = nullptr;
@@ -13030,9 +13053,10 @@ namespace
         bool bDone = false;
         bool bStateLogged = false;
         std::string UnavailableReason;
-        const UClass* ManagerClass = nullptr;
-        UObject* ManagerComponent = nullptr;
-        UFunction* TrySpawnEventFunction = nullptr;
+        std::string LastFailureReason;
+        unsigned int AttemptedMask = 0;
+        UClass* SpawnerClasses[5] = {};
+        std::vector<FBossPendingVerify> PendingVerify;
         int Requested = 0;
         int NextIndex = 0;
         int Spawned = 0;
@@ -13042,6 +13066,7 @@ namespace
     };
 
     FBossRuntimeState GBossState;
+    FNativeBotsRuntimeState GBossBotsState;
 
     void ResetBossRuntimeState()
     {
@@ -13053,15 +13078,20 @@ namespace
         GBossState.bDone = false;
         GBossState.bStateLogged = false;
         GBossState.UnavailableReason.clear();
-        GBossState.ManagerClass = nullptr;
-        GBossState.ManagerComponent = nullptr;
-        GBossState.TrySpawnEventFunction = nullptr;
+        GBossState.LastFailureReason.clear();
+        GBossState.AttemptedMask = 0;
+        for (int Index = 0; Index < 5; ++Index)
+            GBossState.SpawnerClasses[Index] = nullptr;
+        GBossState.PendingVerify.clear();
         GBossState.Requested = 0;
         GBossState.NextIndex = 0;
         GBossState.Spawned = 0;
         GBossState.Failed = 0;
         GBossState.Streak = 0;
         GBossState.NextAttemptMs = 0;
+        GBossBotsState.AIService = nullptr;
+        GBossBotsState.AIServiceSource.clear();
+        GBossBotsState.bServiceLogged = false;
         Bosses::GRequested.store(0, std::memory_order_release);
         Bosses::GSpawned.store(0, std::memory_order_release);
         Bosses::GFailed.store(0, std::memory_order_release);
@@ -13070,9 +13100,12 @@ namespace
             std::memory_order_release);
     }
 
-    void LivingWorldAddLine(const std::string& Line)
+    void StoreBossCounters()
     {
-        GBotReportState.LivingWorldLines.push_back(BotReportSanitize(Line, 185));
+        Bosses::GRequested.store(GBossState.Requested, std::memory_order_release);
+        Bosses::GSpawned.store(GBossState.Spawned, std::memory_order_release);
+        Bosses::GFailed.store(GBossState.Failed, std::memory_order_release);
+        Bosses::GStreak.store(GBossState.Streak, std::memory_order_release);
     }
 
     void SetBossReportStatus(const char* StatusText, bool bFlush)
@@ -13089,6 +13122,14 @@ namespace
             BotReportFlush();
     }
 
+    void PublishBossStatus(Bosses::EStatus Status, bool bFlush)
+    {
+        StoreBossCounters();
+        Bosses::GStatus.store(static_cast<int>(Status), std::memory_order_release);
+        if (GBotReportState.bActive)
+            SetBossReportStatus(Bosses::GetStatusText(static_cast<int>(Status)), bFlush);
+    }
+
     int BossReasonCode(const char* Reason)
     {
         const std::string Text = Reason ? Reason : "";
@@ -13100,12 +13141,29 @@ namespace
             return static_cast<int>(Bosses::EReason::LivingWorldManagerMissing);
         if (Text == "livingworld_layout_mismatch")
             return static_cast<int>(Bosses::EReason::LivingWorldLayoutMismatch);
+        if (Text == "boss_class_missing")
+            return static_cast<int>(Bosses::EReason::BossClassMissing);
+        if (Text == "boss_class_invalid")
+            return static_cast<int>(Bosses::EReason::BossClassInvalid);
+        if (Text == "component_list_failed")
+            return static_cast<int>(Bosses::EReason::ComponentListFailed);
+        if (Text == "spawn_failed" || Text == "returned_null" ||
+            Text == "exception" || Text == "invalid_function")
+            return Text == "exception"
+                ? static_cast<int>(Bosses::EReason::Exception)
+                : static_cast<int>(Bosses::EReason::SpawnFailed);
+        if (Text == "verify_failed")
+            return static_cast<int>(Bosses::EReason::VerifyFailed);
+        if (Text == "ai_service_missing" || Text == "spawnai_function_missing")
+            return static_cast<int>(Bosses::EReason::ServiceMissing);
+        if (Text == "layout_mismatch")
+            return static_cast<int>(Bosses::EReason::LayoutMismatch);
         if (Text == "no_ground_hit")
             return static_cast<int>(Bosses::EReason::NoGroundHit);
-        if (Text == "exception")
-            return static_cast<int>(Bosses::EReason::Exception);
         if (Text == "streak_limit")
             return static_cast<int>(Bosses::EReason::StreakLimit);
+        if (Text == "exception")
+            return static_cast<int>(Bosses::EReason::Exception);
         return static_cast<int>(Bosses::EReason::Unknown);
     }
 
@@ -13113,32 +13171,25 @@ namespace
     {
         GBossState.bUnavailable = true;
         GBossState.UnavailableReason = Reason ? Reason : "unknown";
-        Bosses::GStatus.store(static_cast<int>(Bosses::EStatus::Unavailable),
-            std::memory_order_release);
+        StoreBossCounters();
         Bosses::GStatusReason.store(BossReasonCode(GBossState.UnavailableReason.c_str()),
+            std::memory_order_release);
+        Bosses::GStatus.store(static_cast<int>(Bosses::EStatus::Unavailable),
             std::memory_order_release);
         if (!GBossState.bStateLogged)
         {
             GBossState.bStateLogged = true;
-            WriteBossLog("[Bosses] unavailable reason=%s", GBossState.UnavailableReason.c_str());
+            WriteBossLog("[Bosses] unavailable reason=%s spawned=%d failed=%d",
+                GBossState.UnavailableReason.c_str(), GBossState.Spawned, GBossState.Failed);
             if (GBossState.UnavailableReason == "no_boss_event")
                 WriteBossLog("[Bosses] event result=failed reason=no_boss_event");
         }
         SetBossReportStatus(("unavailable reason=" + GBossState.UnavailableReason).c_str(), true);
     }
 
-    void UpdateBossReportTick(const char* Phase, bool bFlush)
+    bool BossIsLayoutHint(const std::string& Reason)
     {
-        if (!GBotReportState.bActive)
-            return;
-        char Buffer[256]{};
-        std::snprintf(Buffer, sizeof(Buffer),
-            "[Bosses] tick phase=%s requested=%d next=%d spawned=%d failed=%d streak=%d",
-            Phase ? Phase : "unknown", GBossState.Requested, GBossState.NextIndex,
-            GBossState.Spawned, GBossState.Failed, GBossState.Streak);
-        GBotReportState.LivingWorldLastTickLine = BotReportSanitize(Buffer, 185);
-        if (bFlush)
-            BotReportFlush();
+        return Reason == "layout_mismatch";
     }
 
     UObject* GetBossDefaultObjectGuarded(const UClass* Class) noexcept
@@ -13243,175 +13294,173 @@ namespace
         return true;
     }
 
-    bool BuildGetManagerParams(UFunction* Function, void* WorldContextArg,
-        std::vector<uint8>& OutBuffer, FBotSpawnReturnParam& OutReturn, std::string& OutReason)
+    bool BossClassIsChildOfUnsafe(const UClass* Class, const UClass* Base,
+        bool& bOutValid) noexcept
     {
-        OutReason.clear();
-        OutReturn = FBotSpawnReturnParam();
-        if (!Function)
-        {
-            OutReason = "function_missing";
+        bOutValid = false;
+        if (!Class || !Base || !SDK::MemReadable(Class, sizeof(UClass)) ||
+            !SDK::MemReadable(Base, sizeof(UClass)))
             return false;
-        }
-        auto Params = Function->GetParamsNamed();
-        if (Params.Size < 0x10 || Params.Size > 0x30 || Params.NameOffsetMap.size() != 2)
+        bOutValid = true;
+        const UStruct* Current = Class;
+        for (int Depth = 0; Depth < 64 && Current; ++Depth)
         {
-            OutReason = "layout_mismatch";
-            return false;
-        }
-        OutBuffer.assign(Params.Size, 0);
-        constexpr uint64 CPF_Parm = 0x80;
-        constexpr uint64 CPF_OutParm = 0x100;
-        constexpr uint64 CPF_ReturnParm = 0x400;
-        constexpr uint64 CPF_ReferenceParm = 0x8000000;
-        bool bSeenContext = false;
-        bool bSeenReturn = false;
-        for (const auto& Param : Params.NameOffsetMap)
-        {
-            if (!(Param.PropertyFlags & CPF_Parm))
-                continue;
-            if (Param.Offset > Params.Size || Param.ElementSize > Params.Size - Param.Offset)
+            if (!SDK::MemReadable(Current, sizeof(UStruct)))
             {
-                OutReason = "layout_mismatch";
+                bOutValid = false;
                 return false;
             }
-            if (Param.PropertyFlags & CPF_ReturnParm)
-            {
-                if (Param.ElementSize != sizeof(void*) || bSeenReturn ||
-                    Param.Name != "ReturnValue")
-                {
-                    OutReason = "layout_mismatch";
-                    return false;
-                }
-                bSeenReturn = true;
-                OutReturn.bFound = true;
-                OutReturn.Offset = Param.Offset;
-                OutReturn.Size = Param.ElementSize;
-                OutReturn.Flags = Param.PropertyFlags;
-                continue;
-            }
-            if (Param.PropertyFlags & (CPF_OutParm | CPF_ReferenceParm))
-            {
-                OutReason = "layout_mismatch";
-                return false;
-            }
-            if (Param.Name != "WorldContextObject" ||
-                Param.ElementSize != sizeof(void*) || bSeenContext)
-            {
-                OutReason = "layout_mismatch";
-                return false;
-            }
-            void* Value = WorldContextArg;
-            std::memcpy(OutBuffer.data() + Param.Offset, &Value, sizeof(void*));
-            bSeenContext = true;
+            if (Current == Base)
+                return true;
+            Current = Current->GetSuper();
         }
-        if (!bSeenContext || !bSeenReturn)
-        {
-            OutReason = "layout_mismatch";
-            return false;
-        }
-        return true;
+        return false;
     }
 
-    // Strict layout check for the belegte TrySpawnEvent signature:
-    // bool TrySpawnEvent(FDataTableRowHandle EventEntry, FTransform SpawnLocation,
-    //     FDelegate& OnRequestFinished, int32_t& RequestID)
-    bool ValidateTrySpawnEventLayout(UFunction* Function, std::string& OutReason)
+    UClass* LoadBossClassUnsafe(const wchar_t* Path, std::string& OutReason)
     {
         OutReason.clear();
-        if (!Function)
         {
-            OutReason = "function_missing";
-            return false;
+            if (!Path || !*Path)
+            {
+                OutReason = "boss_class_missing";
+                return nullptr;
+            }
+            const UClass* ClassOfClass = UClass::StaticClass();
+            if (!ClassOfClass || !SDK::Offsets::StaticLoadObject)
+            {
+                OutReason = "boss_class_missing";
+                return nullptr;
+            }
+            const UObject* Loaded = SDK::StaticLoadObject(Path, ClassOfClass);
+            if (!Loaded || !IsSaneObject(const_cast<UObject*>(Loaded)))
+            {
+                OutReason = "boss_class_missing";
+                return nullptr;
+            }
+            if (!Loaded->IsA(ClassOfClass))
+            {
+                OutReason = "boss_class_invalid";
+                return nullptr;
+            }
+            UClass* LoadedClass = const_cast<UClass*>(reinterpret_cast<const UClass*>(Loaded));
+            const UClass* SpawnerBase = SDK::FindClass("FortAthenaAISpawnerData");
+            if (!SpawnerBase || !SDK::MemReadable(SpawnerBase, sizeof(UClass)))
+            {
+                OutReason = "boss_class_invalid";
+                return nullptr;
+            }
+            bool bHierarchyValid = false;
+            const bool bChild = BossClassIsChildOfUnsafe(LoadedClass, SpawnerBase,
+                bHierarchyValid);
+            if (!bHierarchyValid || !bChild)
+            {
+                OutReason = "boss_class_invalid";
+                return nullptr;
+            }
+            return LoadedClass;
         }
-        auto Params = Function->GetParamsNamed();
-        if (Params.Size < 0x80 || Params.Size > 0x300 || Params.NameOffsetMap.size() != 5)
+    }
+
+    UClass* LoadBossClassGuarded(const wchar_t* Path, std::string& OutReason) noexcept
+    {
+        OutReason.clear();
+        __try
         {
-            OutReason = "layout_mismatch";
-            return false;
+            return LoadBossClassUnsafe(Path, OutReason);
         }
-        constexpr uint64 CPF_Parm = 0x80;
-        constexpr uint64 CPF_OutParm = 0x100;
-        constexpr uint64 CPF_ReturnParm = 0x400;
-        constexpr uint64 CPF_ReferenceParm = 0x8000000;
-        bool bSeenEvent = false;
-        bool bSeenLocation = false;
-        bool bSeenDelegate = false;
-        bool bSeenRequest = false;
-        bool bSeenReturn = false;
-        for (const auto& Param : Params.NameOffsetMap)
+        __except (EXCEPTION_EXECUTE_HANDLER)
         {
-            if (!(Param.PropertyFlags & CPF_Parm))
-                continue;
-            if (Param.Offset > Params.Size || Param.ElementSize > Params.Size - Param.Offset)
+            OutReason = "exception";
+            return nullptr;
+        }
+    }
+
+    UObject* CreateBossComponentListUnsafe(UClass* BossClass, UObject* OuterObject,
+        std::string& OutReason)
+    {
+        OutReason.clear();
+        {
+            if (!BossClass || !IsSaneObject(OuterObject))
+            {
+                OutReason = "component_list_failed";
+                return nullptr;
+            }
+            const UClass* ListClass = SDK::FindClass("FortAthenaAISpawnerDataComponentList");
+            if (!ListClass || !SDK::MemReadable(ListClass, sizeof(UClass)))
+            {
+                OutReason = "component_list_failed";
+                return nullptr;
+            }
+            UObject* BossDefault = GetBossDefaultObjectGuarded(BossClass);
+            if (!IsSaneObject(BossDefault))
+            {
+                OutReason = "component_list_failed";
+                return nullptr;
+            }
+            bool bFromClass = true;
+            UFunction* Function = BossDefault->GetFunction("CreateComponentListFromClass");
+            if (!IsSaneObject(reinterpret_cast<UObject*>(Function)))
+            {
+                Function = BossDefault->GetFunction("CreateComponentList");
+                bFromClass = false;
+            }
+            if (!IsSaneObject(reinterpret_cast<UObject*>(Function)))
+            {
+                OutReason = "component_list_failed";
+                return nullptr;
+            }
+            std::vector<uint8> Buffer;
+            FBotSpawnReturnParam ReturnParam;
+            std::string Reason;
+            const bool bBuilt = bFromClass
+                ? BuildCreateFromClassParams(Function, BossClass, OuterObject, Buffer,
+                    ReturnParam, Reason)
+                : BuildCreateListParams(Function, OuterObject, Buffer, ReturnParam, Reason);
+            if (!bBuilt)
             {
                 OutReason = "layout_mismatch";
-                return false;
+                return nullptr;
             }
-            if (Param.PropertyFlags & CPF_ReturnParm)
+            if (!InvokeBotSpawnGuarded(BossDefault, Function,
+                    Buffer.empty() ? nullptr : Buffer.data()))
             {
-                if (Param.ElementSize != 1 || bSeenReturn || Param.Name != "ReturnValue")
-                {
-                    OutReason = "layout_mismatch";
-                    return false;
-                }
-                bSeenReturn = true;
-                continue;
+                OutReason = "exception";
+                return nullptr;
             }
-            if (Param.Name == "EventEntry")
+            void* Result = nullptr;
+            if (!ReadPointerReturn(ReturnParam, Buffer, Result) || !Result)
             {
-                if (bSeenEvent || Param.ElementSize != 0x10 ||
-                    (Param.PropertyFlags & (CPF_OutParm | CPF_ReferenceParm)))
-                {
-                    OutReason = "layout_mismatch";
-                    return false;
-                }
-                bSeenEvent = true;
+                OutReason = "component_list_failed";
+                return nullptr;
             }
-            else if (Param.Name == "SpawnLocation")
+            UObject* ComponentList = reinterpret_cast<UObject*>(Result);
+            if (!IsSaneObject(ComponentList) || !ComponentList->Class ||
+                !ComponentList->Class->IsA(ListClass))
             {
-                if (bSeenLocation || Param.ElementSize != 0x60 ||
-                    (Param.PropertyFlags & (CPF_OutParm | CPF_ReferenceParm)))
-                {
-                    OutReason = "layout_mismatch";
-                    return false;
-                }
-                bSeenLocation = true;
+                OutReason = "component_list_failed";
+                return nullptr;
             }
-            else if (Param.Name == "OnRequestFinished")
-            {
-                if (bSeenDelegate ||
-                    !(Param.PropertyFlags & (CPF_OutParm | CPF_ReferenceParm)) ||
-                    (Param.ElementSize != 0x0c && Param.ElementSize != 0x10))
-                {
-                    OutReason = "layout_mismatch";
-                    return false;
-                }
-                bSeenDelegate = true;
-            }
-            else if (Param.Name == "RequestID")
-            {
-                if (bSeenRequest ||
-                    !(Param.PropertyFlags & (CPF_OutParm | CPF_ReferenceParm)) ||
-                    Param.ElementSize != sizeof(int32))
-                {
-                    OutReason = "layout_mismatch";
-                    return false;
-                }
-                bSeenRequest = true;
-            }
-            else
-            {
-                OutReason = "layout_mismatch";
-                return false;
-            }
+            WriteBossVerboseLog("[Bosses] component_list result=ok fn=%s class=%s",
+                bFromClass ? "CreateComponentListFromClass" : "CreateComponentList",
+                SafeSdkName(BossClass->Name).c_str());
+            return ComponentList;
         }
-        if (!bSeenEvent || !bSeenLocation || !bSeenDelegate || !bSeenRequest || !bSeenReturn)
+    }
+
+    UObject* CreateBossComponentListGuarded(UClass* BossClass, UObject* OuterObject,
+        std::string& OutReason) noexcept
+    {
+        OutReason.clear();
+        __try
         {
-            OutReason = "layout_mismatch";
-            return false;
+            return CreateBossComponentListUnsafe(BossClass, OuterObject, OutReason);
         }
-        return true;
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            OutReason = "exception";
+            return nullptr;
+        }
     }
 
     void RunBossDiscovery(UWorld* World, AFortGameStateAthena* GameState,
@@ -13425,95 +13474,247 @@ namespace
             const FBossDefinition& Definition = GetBossDefinition(Index);
             const std::string BossName = BossAscii(Definition.Name);
             const std::string Poi = BossAscii(Definition.Poi);
+            const std::string Path = BossAscii(Definition.ClassPath);
             LivingWorldAddLine("boss=" + BossName + " poi=" + Poi +
-                " pos=" + std::to_string(Definition.MapU) + "," + std::to_string(Definition.MapV));
+                " pos=" + std::to_string(Definition.MapU) + "," +
+                std::to_string(Definition.MapV) + " path=" + Path);
+            WriteBossVerboseLog("[Bosses] definition boss=%s poi=%s path=%s token=%s",
+                BossName.c_str(), Poi.c_str(), Path.c_str(),
+                BossAscii(Definition.PawnToken).c_str());
+        }
+        LivingWorldAddLine("spawn=StaticLoadObject CreateComponentListFromClass SpawnAI");
+        WriteBossVerboseLog("[Bosses] discovery source=velora_r6 spawner_data=5");
+        if (!GBossState.bUnavailable && !GBossState.bDone)
+            PublishBossStatus(Bosses::EStatus::Spawning, false);
+    }
+
+    void HandleBossFailure(int Index, const std::string& Reason, bool bLogSpawn)
+    {
+        const FBossDefinition& Definition = GetBossDefinition(Index);
+        const std::string BossName = BossAscii(Definition.Name);
+        const std::string Poi = BossAscii(Definition.Poi);
+        const std::string Path = BossAscii(Definition.ClassPath);
+        const std::string SafeReason = Reason.empty() ? "spawn_failed" : Reason;
+
+        GBossState.Failed++;
+        GBossState.LastFailureReason = SafeReason;
+        if (!BossIsLayoutHint(SafeReason))
+            GBossState.Streak++;
+        StoreBossCounters();
+
+        if (bLogSpawn)
+        {
+            WriteBossLog("[Bosses] spawn result=failed reason=%s boss=%s poi=%s path=%s",
+                SafeReason.c_str(), BossName.c_str(), Poi.c_str(), Path.c_str());
+        }
+        LivingWorldAddLine("spawn boss=" + BossName + " result=failed reason=" + SafeReason);
+
+        if (GBossState.Streak >= 5)
+        {
+            WriteBossLog("[Bosses] stop reason=streak_limit failed=%d", GBossState.Failed);
+            MarkBossUnavailable("streak_limit");
+            return;
+        }
+        if (GBotReportState.bActive)
+            SetBossReportStatus("spawning", false);
+    }
+
+    void AttemptBossSpawn(UWorld* World, AFortGameMode* GameMode,
+        AFortGameStateAthena* GameState, int Index, ULONGLONG Now)
+    {
+        const FBossDefinition& Definition = GetBossDefinition(Index);
+        const std::string BossName = BossAscii(Definition.Name);
+        const std::string Poi = BossAscii(Definition.Poi);
+        const std::string Path = BossAscii(Definition.ClassPath);
+        const std::string Token = BossAscii(Definition.PawnToken);
+
+        FVector Location{};
+        if (!ResolveBossSpawnLocation(World, Definition, Location))
+        {
+            HandleBossFailure(Index, "no_ground_hit", true);
+            return;
         }
 
-        const UClass* ManagerClass = SDK::FindClass("FortAthenaLivingWorldManager");
-        if (!ManagerClass || !SDK::MemReadable(ManagerClass, sizeof(UClass)))
+        std::string Reason;
+        UClass* BossClass = LoadBossClassGuarded(Definition.ClassPath, Reason);
+        if (!BossClass)
         {
-            LivingWorldAddLine("class=FortAthenaLivingWorldManager found=0");
-            MarkBossUnavailable("livingworld_class_missing");
+            WriteBossVerboseLog("[Bosses] class failed boss=%s reason=%s path=%s",
+                BossName.c_str(), Reason.c_str(), Path.c_str());
+            HandleBossFailure(Index, Reason, true);
             return;
         }
-        GBossState.ManagerClass = ManagerClass;
-        LivingWorldAddLine("class=FortAthenaLivingWorldManager found=1");
+        GBossState.SpawnerClasses[Index] = BossClass;
+        WriteBossVerboseLog("[Bosses] class ok boss=%s class=%s path=%s",
+            BossName.c_str(), SafeSdkName(BossClass->Name).c_str(), Path.c_str());
 
-        UObject* ManagerDefault = GetBossDefaultObjectGuarded(ManagerClass);
-        if (!IsSaneObject(ManagerDefault))
+        UObject* ComponentList = CreateBossComponentListGuarded(BossClass,
+            reinterpret_cast<UObject*>(GameState), Reason);
+        if (!ComponentList)
         {
-            MarkBossUnavailable("livingworld_class_missing");
+            HandleBossFailure(Index, Reason, true);
             return;
         }
-        UFunction* GetManagerFunction = ManagerDefault->GetFunction("GetLivingWorldManager");
-        if (!IsSaneObject(reinterpret_cast<UObject*>(GetManagerFunction)))
-        {
-            LivingWorldAddLine("fn=GetLivingWorldManager present=0");
-            MarkBossUnavailable("livingworld_layout_mismatch");
-            return;
-        }
-        LivingWorldAddLine("fn=GetLivingWorldManager present=1");
 
-        std::vector<uint8> Buffer;
-        FBotSpawnReturnParam ReturnParam;
-        std::string ParamsReason;
-        if (!BuildGetManagerParams(GetManagerFunction,
-                IsSaneObject(reinterpret_cast<UObject*>(GameState))
-                    ? reinterpret_cast<void*>(GameState) : reinterpret_cast<void*>(World),
-                Buffer, ReturnParam, ParamsReason))
+        AFortPlayerControllerAthena* HostController = FindHostController(World, GameMode);
+        AActor* HostPawn = nullptr;
+        if (HostController)
         {
-            WriteBossLog("[Bosses] GetLivingWorldManager layout_mismatch");
-            MarkBossUnavailable("livingworld_layout_mismatch");
+            if (HostController->HasMyFortPawn() &&
+                IsSaneObject(reinterpret_cast<UObject*>(HostController->MyFortPawn)))
+                HostPawn = reinterpret_cast<AActor*>(HostController->MyFortPawn);
+            else if (HostController->HasPawn() &&
+                IsSaneObject(reinterpret_cast<UObject*>(HostController->Pawn)))
+                HostPawn = reinterpret_cast<AActor*>(HostController->Pawn);
+        }
+        std::string ServiceHow;
+        UObject* Service = FindAIServicePlayerBots(World, GameMode, HostController,
+            GBossBotsState, ServiceHow);
+        if (!IsSaneObject(Service))
+        {
+            HandleBossFailure(Index, "ai_service_missing", true);
             return;
         }
-        if (!InvokeBotSpawnGuarded(ManagerDefault, GetManagerFunction,
-                Buffer.empty() ? nullptr : Buffer.data()))
+        UFunction* SpawnAiFn = Service->GetFunction("SpawnAI");
+        if (!IsSaneObject(reinterpret_cast<UObject*>(SpawnAiFn)))
         {
-            MarkBossUnavailable("exception");
+            HandleBossFailure(Index, "spawnai_function_missing", true);
             return;
         }
-        void* ManagerResult = nullptr;
-        if (!ReturnParam.bFound || ReturnParam.Size != sizeof(void*) ||
-            ReturnParam.Offset > Buffer.size() ||
-            ReturnParam.Size > Buffer.size() - ReturnParam.Offset)
-        {
-            MarkBossUnavailable("livingworld_layout_mismatch");
-            return;
-        }
-        std::memcpy(&ManagerResult, Buffer.data() + ReturnParam.Offset, sizeof(void*));
-        UObject* Manager = reinterpret_cast<UObject*>(ManagerResult);
-        if (!IsSaneObject(Manager))
-        {
-            MarkBossUnavailable("livingworld_manager_missing");
-            return;
-        }
-        GBossState.ManagerComponent = Manager;
-        LivingWorldAddLine("fn=GetLivingWorldManager result=ok");
 
-        UFunction* TrySpawnEventFn = Manager->GetFunction("TrySpawnEvent");
-        if (!IsSaneObject(reinterpret_cast<UObject*>(TrySpawnEventFn)))
-            TrySpawnEventFn = ManagerDefault->GetFunction("TrySpawnEvent");
-        GBossState.TrySpawnEventFunction = TrySpawnEventFn;
-        std::string LayoutReason;
-        const bool bLayoutOk = ValidateTrySpawnEventLayout(TrySpawnEventFn, LayoutReason);
-        LivingWorldAddLine(std::string("fn=TrySpawnEvent present=") +
-            (IsSaneObject(reinterpret_cast<UObject*>(TrySpawnEventFn)) ? "1" : "0") +
-            " layout=" + (bLayoutOk ? "ok" : LayoutReason));
-        UFunction* OnActorSpawnedFn = Manager->GetFunction("OnActorSpawned");
-        if (!IsSaneObject(reinterpret_cast<UObject*>(OnActorSpawnedFn)))
-            OnActorSpawnedFn = ManagerDefault->GetFunction("OnActorSpawned");
-        LivingWorldAddLine(std::string("fn=OnActorSpawned present=") +
-            (IsSaneObject(reinterpret_cast<UObject*>(OnActorSpawnedFn)) ? "1" : "0"));
-        LivingWorldAddLine("event_entry=FDataTableRowHandle boss_rows=0 boss_classes=0");
-        WriteBossVerboseLog(
-            "[Bosses] discovery manager=1 tryspawnevent=%d layout=%d onactorspawned=%d",
-            IsSaneObject(reinterpret_cast<UObject*>(TrySpawnEventFn)) ? 1 : 0,
-            bLayoutOk ? 1 : 0,
-            IsSaneObject(reinterpret_cast<UObject*>(OnActorSpawnedFn)) ? 1 : 0);
+        FBotSpawnInvocationContext Context{};
+        Context.World = World;
+        Context.GameMode = reinterpret_cast<UObject*>(GameMode);
+        Context.GameState = reinterpret_cast<UObject*>(GameState);
+        Context.HostController = reinterpret_cast<AActor*>(HostController);
+        Context.HostPawn = HostPawn;
+        Context.ComponentList = ComponentList;
+        Context.SpawnLocation = Location;
+        Context.SpawnRotation = FRotator(0.0, static_cast<double>(Index * 45), 0.0);
 
-        // Kein Boss-Event (DataTable + RowName) und keine Boss-Klasse im
-        // 28.30-Dump belegt. Keinen Spawn versuchen, keinen Pfad raten.
-        MarkBossUnavailable("no_boss_event");
+        bool bBufferOk = false;
+        void* ReturnedObject = nullptr;
+        const bool bOk = InvokeSpawnFunction(Service, SpawnAiFn, Context, "spawnai",
+            GameState, Reason, &bBufferOk, &ReturnedObject);
+        if (!bOk)
+        {
+            HandleBossFailure(Index, Reason.empty() ? "spawn_failed" : Reason, true);
+            return;
+        }
+
+        WriteBossLog("[Bosses] spawn result=ok boss=%s poi=%s loc=%.0f %.0f %.0f class=%s via=spawnai service=%s returned=%d",
+            BossName.c_str(), Poi.c_str(), Location.X, Location.Y, Location.Z,
+            SafeSdkName(BossClass->Name).c_str(), ServiceHow.c_str(),
+            ReturnedObject ? 1 : 0);
+        LivingWorldAddLine("spawn boss=" + BossName + " result=ok via=spawnai class=" +
+            SafeSdkName(BossClass->Name));
+
+        FBossPendingVerify Pending;
+        Pending.BossName = BossName;
+        Pending.PawnToken = Token;
+        Pending.Location = Location;
+        Pending.VerifyAtMs = Now + 1000;
+        Pending.ReturnedObject = reinterpret_cast<UObject*>(ReturnedObject);
+        GBossState.PendingVerify.push_back(Pending);
+        PublishBossStatus(Bosses::EStatus::Spawning, false);
+    }
+
+    void VerifyPendingBosses(UWorld* World, ULONGLONG Now)
+    {
+        if (GBossState.PendingVerify.empty())
+            return;
+
+        struct FVerifyEntry
+        {
+            FBossPendingVerify Pending;
+            int BossIndex = 0;
+        };
+        std::vector<FVerifyEntry> Due;
+        for (size_t Index = 0; Index < GBossState.PendingVerify.size();)
+        {
+            if (Now >= GBossState.PendingVerify[Index].VerifyAtMs)
+            {
+                FVerifyEntry Entry;
+                Entry.Pending = GBossState.PendingVerify[Index];
+                Entry.BossIndex = -1;
+                for (int DefIndex = 0; DefIndex < 5; ++DefIndex)
+                {
+                    if (Entry.Pending.BossName == BossAscii(GetBossDefinition(DefIndex).Name))
+                    {
+                        Entry.BossIndex = DefIndex;
+                        break;
+                    }
+                }
+                Due.push_back(Entry);
+                GBossState.PendingVerify.erase(GBossState.PendingVerify.begin() +
+                    static_cast<std::ptrdiff_t>(Index));
+            }
+            else
+            {
+                ++Index;
+            }
+        }
+        if (Due.empty())
+            return;
+
+        TArray<AActor*> Pawns = UGameplayStatics::GetAllActorsOfClass(World, APawn::StaticClass());
+        for (const FVerifyEntry& Entry : Due)
+        {
+            bool bFound = false;
+            std::string FoundClass = "none";
+            for (int32 PawnIndex = 0; PawnIndex < Pawns.Num(); ++PawnIndex)
+            {
+                AActor* Actor = Pawns[PawnIndex];
+                if (!Actor || !IsSaneObject(reinterpret_cast<UObject*>(Actor)) ||
+                    !Actor->Class)
+                    continue;
+                const std::string ClassName = SafeSdkName(Actor->Class->Name);
+                if (ClassName.find(Entry.Pending.PawnToken) == std::string::npos)
+                    continue;
+                const FVector ActorLocation = Actor->K2_GetActorLocation();
+                const double DeltaX = static_cast<double>(ActorLocation.X) -
+                    static_cast<double>(Entry.Pending.Location.X);
+                const double DeltaY = static_cast<double>(ActorLocation.Y) -
+                    static_cast<double>(Entry.Pending.Location.Y);
+                const double DeltaZ = static_cast<double>(ActorLocation.Z) -
+                    static_cast<double>(Entry.Pending.Location.Z);
+                if (DeltaX * DeltaX + DeltaY * DeltaY + DeltaZ * DeltaZ > 1500.0 * 1500.0)
+                    continue;
+                bFound = true;
+                FoundClass = ClassName;
+                break;
+            }
+
+            if (bFound)
+            {
+                GBossState.Spawned++;
+                GBossState.Streak = 0;
+                StoreBossCounters();
+                WriteBossLog("[Bosses] verify name=%s found=1 class=%s",
+                    Entry.Pending.BossName.c_str(), FoundClass.c_str());
+                LivingWorldAddLine("verify name=" + Entry.Pending.BossName +
+                    " found=1 class=" + FoundClass);
+                if (GBotReportState.bActive)
+                    SetBossReportStatus("spawning", false);
+            }
+            else
+            {
+                WriteBossLog("[Bosses] verify name=%s found=0 token=%s",
+                    Entry.Pending.BossName.c_str(), Entry.Pending.PawnToken.c_str());
+                LivingWorldAddLine("verify name=" + Entry.Pending.BossName + " found=0");
+                if (Entry.BossIndex >= 0)
+                    HandleBossFailure(Entry.BossIndex, "verify_failed", false);
+                else
+                {
+                    GBossState.Failed++;
+                    GBossState.LastFailureReason = "verify_failed";
+                    GBossState.Streak++;
+                    StoreBossCounters();
+                    if (GBossState.Streak >= 5)
+                        MarkBossUnavailable("streak_limit");
+                }
+            }
+        }
     }
 
     void BossTickUnsafe()
@@ -13567,7 +13768,11 @@ namespace
             GBossState.Requested = Requested;
             Bosses::GRequested.store(Requested, std::memory_order_release);
         }
-        GBossState.Requested = Requested;
+        if (GBossState.Requested != Requested)
+        {
+            GBossState.Requested = Requested;
+            Bosses::GRequested.store(Requested, std::memory_order_release);
+        }
 
         if (!GameMode->HasbWorldIsReady() || !GameMode->bWorldIsReady)
             return;
@@ -13575,13 +13780,83 @@ namespace
             BotReportFName(GameMode->MatchState) == "WaitingToStart")
             return;
 
+        RunBotSdkLayoutCheck();
         if (!GBossState.bDiscoveryDone)
             RunBossDiscovery(World, GameState, GameMode);
         if (GBossState.bUnavailable)
             return;
 
-        if (GBossState.bTerminal || GBossState.bDone)
+        const ULONGLONG Now = GetTickCount64();
+
+        // Verify first so a found actor is counted before the final state.
+        VerifyPendingBosses(World, Now);
+        if (GBossState.bUnavailable)
             return;
+
+        bool bAllAttempted = true;
+        int NextAttempt = -1;
+        for (int Index = 0; Index < GBossState.Requested; ++Index)
+        {
+            if ((GBossState.AttemptedMask & (1u << Index)) == 0)
+            {
+                bAllAttempted = false;
+                if (NextAttempt < 0)
+                    NextAttempt = Index;
+            }
+        }
+
+        if (!bAllAttempted && NextAttempt >= 0 && Now >= GBossState.NextAttemptMs)
+        {
+            GBossState.AttemptedMask |= (1u << NextAttempt);
+            GBossState.NextAttemptMs = Now + 1000;
+            GBossState.NextIndex = NextAttempt + 1;
+            AttemptBossSpawn(World, GameMode, GameState, NextAttempt, Now);
+            if (GBossState.bUnavailable)
+                return;
+            bAllAttempted = true;
+            for (int Index = 0; Index < GBossState.Requested; ++Index)
+            {
+                if ((GBossState.AttemptedMask & (1u << Index)) == 0)
+                {
+                    bAllAttempted = false;
+                    break;
+                }
+            }
+        }
+
+        if (bAllAttempted && GBossState.PendingVerify.empty() && !GBossState.bUnavailable)
+        {
+            if (GBossState.Spawned > 0)
+            {
+                if (!GBossState.bDone)
+                {
+                    GBossState.bDone = true;
+                    WriteBossLog("[Bosses] done spawned=%d requested=%d failed=%d",
+                        GBossState.Spawned, GBossState.Requested, GBossState.Failed);
+                    LivingWorldAddLine("done spawned=" + std::to_string(GBossState.Spawned) +
+                        " requested=" + std::to_string(GBossState.Requested));
+                }
+                PublishBossStatus(Bosses::EStatus::Ok, true);
+            }
+            else
+            {
+                const std::string Reason = GBossState.LastFailureReason.empty()
+                    ? std::string("spawn_failed") : GBossState.LastFailureReason;
+                MarkBossUnavailable(Reason.c_str());
+            }
+            return;
+        }
+
+        if (!GBossState.bDone)
+        {
+            const int Status = Bosses::GStatus.load(std::memory_order_acquire);
+            if (Status == static_cast<int>(Bosses::EStatus::Disabled) ||
+                Status == static_cast<int>(Bosses::EStatus::Active) ||
+                Status == static_cast<int>(Bosses::EStatus::Ok))
+                PublishBossStatus(Bosses::EStatus::Spawning, false);
+            else
+                StoreBossCounters();
+        }
     }
 
     void BossHandleException()
