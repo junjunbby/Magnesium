@@ -11,6 +11,7 @@
 #include "../../Erbium/Private/ArenaTelemetryPolicy.h"
 #include "../../Erbium/Public/Configuration.h"
 #include "../../Erbium/Public/DiagLog.h"
+#include "../../Erbium/Public/BotTest.h"
 #include "../Public/FortLootPackage.h"
 #include "../../Erbium/Public/Events.h"
 #include "../../Erbium/Public/LateGame.h"
@@ -1566,6 +1567,11 @@ static bool UsesTrackedLegacySpawnedBotLifecycle()
     return VersionInfo.FortniteVersion == 1.72 || VersionInfo.FortniteVersion == 2.50;
 }
 static std::unordered_set<AFortPlayerControllerAthena*> GSpawnedBotControllers;
+static std::unordered_set<AFortPlayerControllerAthena*> GGuiButtonSpawnedBotControllers;
+static bool GGuiBotCommandActive = false;
+static bool GGuiBotCommandSpawned = false;
+static bool GGuiBotCommandFailed = false;
+static std::wstring GGuiBotCommandFailureReason;
 static bool GPlayerMapIconsWereEnabled = false;
 static bool GSpawnedBotMapIconBackfillActive = false;
 static size_t GSpawnedBotMapIconBackfillCursor = 0;
@@ -1628,6 +1634,7 @@ static void UnregisterTrackedSpawnedBotController(AFortPlayerControllerAthena* P
     if (!PlayerController)
         return;
     GSpawnedBotControllers.erase(PlayerController);
+    GGuiButtonSpawnedBotControllers.erase(PlayerController);
     GSpawnedBotStormSuppressionLoggedControllers.erase(PlayerController);
     G172SpawnedBotRemovalAttempts.erase(PlayerController);
     for (const auto& Pending : GPendingSpawnedBotEquipment)
@@ -11563,6 +11570,7 @@ static void RefreshSpawnedBotTrackingWorld()
     GPendingSpawnedBotEquipment.clear();
     G172SpawnedBotRemovalAttempts.clear();
     GSpawnedBotControllers.clear();
+    GGuiButtonSpawnedBotControllers.clear();
     GPlayerMapIconsWereEnabled = false;
     GSpawnedBotMapIconBackfillActive = false;
     GSpawnedBotMapIconBackfillCursor = 0;
@@ -19377,7 +19385,7 @@ cheat shortcmds <items/objects> - Lists all short names for cheat give/spawn
         const bool bHostCheatOverride = GUI::GetSelectedPlaylist() !=
                 static_cast<int>(Playlist::OnlyUp) && IsCheatCommandHost(PlayerController);
         const bool bCanUseCheatCommands = FConfiguration::bEnableCheats.load(
-                std::memory_order_acquire) || bHostCheatOverride;
+                std::memory_order_acquire) || bHostCheatOverride || GGuiBotCommandActive;
 
         if (bCanUseCheatCommands)
         {
@@ -21006,6 +21014,12 @@ cheat shortcmds <items/objects> - Lists all short names for cheat give/spawn
                     {
                         ++FailedCount;
                         DiagLog::NoteBotSpawnFailed();
+                        if (GGuiBotCommandActive)
+                        {
+                            GGuiBotCommandFailed = true;
+                            if (GGuiBotCommandFailureReason.empty() && Reason)
+                                GGuiBotCommandFailureReason = Reason;
+                        }
                         if (FirstFailure.empty() && Reason)
                             FirstFailure = Reason;
                     };
@@ -21343,6 +21357,11 @@ cheat shortcmds <items/objects> - Lists all short names for cheat give/spawn
                             ? L" @ " + FormatCommandFloatForMessage((float)SpawnLocation.X) + L" " + FormatCommandFloatForMessage((float)SpawnLocation.Y) + L" " + FormatCommandFloatForMessage((float)SpawnLocation.Z)
                             : std::wstring()) + L")";
                     CallerController->ClientMessage(FString(Message.c_str()), FName(), 1.f);
+                    if (GGuiBotCommandActive)
+                    {
+                        GGuiBotCommandSpawned = true;
+                        GGuiButtonSpawnedBotControllers.insert(PC);
+                    }
                     ++SpawnedCount;
                     DiagLog::NoteBotSpawned();
                 }
@@ -28068,4 +28087,164 @@ void AFortPlayerControllerAthena::PostLoadHook()
     if (DefaultMarkerComp)
         Utils::ExecHook(DefaultMarkerComp->GetFunction("ServerAddMapMarker"), ServerAddMapMarker,
             ServerAddMapMarkerOG);
+}
+
+namespace BotTest
+{
+    static std::string AsciiFromWide(const std::wstring& Value)
+    {
+        std::string Result;
+        Result.reserve(Value.size());
+        for (wchar_t Character : Value)
+            Result.push_back(static_cast<char>(Character));
+        return Result;
+    }
+
+    static void PublishExceptionResult(bool bSpawnRequested, bool bClearRequested)
+    {
+        if (bSpawnRequested)
+            PublishResult(std::string("bot spawn failed: exception"));
+        if (bClearRequested && !bSpawnRequested)
+            PublishResult(std::string("clear bots failed: exception"));
+    }
+
+    static void GameThreadTickUnsafe(bool bSpawnRequested, bool bClearRequested)
+    {
+        {
+            auto World = UWorld::GetWorld();
+            auto GameMode = World && World->AuthorityGameMode
+                    ? (AFortGameMode*)World->AuthorityGameMode : nullptr;
+            if (!World || !GameMode)
+            {
+                if (bSpawnRequested)
+                    PublishResult("bot spawn failed: no active match");
+                if (bClearRequested)
+                    PublishResult("clear bots failed: no active match");
+                return;
+            }
+
+            if (bSpawnRequested)
+            {
+                AFortPlayerControllerAthena* HostController = nullptr;
+                auto Driver = static_cast<UNetDriver*>(World->NetDriver);
+                if (Driver)
+                {
+                    for (auto Connection : Driver->ClientConnections)
+                    {
+                        if (Connection && Connection->PlayerController)
+                        {
+                            HostController = static_cast<AFortPlayerControllerAthena*>(
+                                Connection->PlayerController);
+                            break;
+                        }
+                    }
+                }
+
+                if (!HostController)
+                {
+                    PublishResult("bot spawn failed: no player controller");
+                }
+                else if (!HostController->Pawn)
+                {
+                    PublishResult("bot spawn failed: no player pawn");
+                }
+                else
+                {
+                    GGuiBotCommandActive = true;
+                    GGuiBotCommandSpawned = false;
+                    GGuiBotCommandFailed = false;
+                    GGuiBotCommandFailureReason.clear();
+
+                    auto Function = HostController->GetFunction("ServerCheat");
+                    if (Function)
+                    {
+                        FString Command(L"cheat spawnbot");
+                        HostController->ProcessEvent(Function, &Command);
+                    }
+
+                    GGuiBotCommandActive = false;
+                    if (GGuiBotCommandSpawned)
+                    {
+                        PublishResult("bot spawned");
+                        SDK::DbgLog("[GUI] spawnbot: ok\n");
+                        DiagLog::WriteLine("[GUI] spawnbot: ok");
+                    }
+                    else
+                    {
+                        std::string Reason = "cheat spawnbot did not spawn a bot";
+                        if (GGuiBotCommandFailed && !GGuiBotCommandFailureReason.empty())
+                            Reason = AsciiFromWide(GGuiBotCommandFailureReason);
+                        PublishResult("bot spawn failed: " + Reason);
+                        SDK::DbgLog("[GUI] spawnbot: failed %s\n", Reason.c_str());
+                        DiagLog::WriteLine("[GUI] spawnbot: failed %s", Reason.c_str());
+                    }
+                }
+            }
+
+            if (bClearRequested)
+            {
+                std::vector<AFortPlayerControllerAthena*> BotsToRemove;
+                for (auto BotController : GGuiButtonSpawnedBotControllers)
+                {
+                    if (!BotController || !IsTrackedSpawnedBotController(BotController))
+                        continue;
+                    for (auto Player : GameMode->AlivePlayers)
+                    {
+                        if (Player == BotController)
+                        {
+                            BotsToRemove.push_back(BotController);
+                            break;
+                        }
+                    }
+                }
+
+                int Removed = 0;
+                for (auto BotController : BotsToRemove)
+                {
+                    GGuiButtonSpawnedBotControllers.erase(BotController);
+                    UnregisterTrackedSpawnedBotController(BotController);
+                    G172SpawnedBotRemovalAttempts.erase(BotController);
+                    if (BotController->MyFortPawn)
+                        BotController->MyFortPawn->K2_DestroyActor();
+                    else if (BotController->Pawn)
+                        BotController->Pawn->K2_DestroyActor();
+                    if (BotController->PlayerState)
+                        BotController->PlayerState->K2_DestroyActor();
+                    BotController->K2_DestroyActor();
+                    ++Removed;
+                }
+                GGuiButtonSpawnedBotControllers.clear();
+
+                if (Removed > 0)
+                {
+                    char Message[64]{};
+                    snprintf(Message, sizeof(Message), "bots cleared (%d)", Removed);
+                    PublishResult(Message);
+                    DiagLog::WriteLine("[GUI] clearbots: removed %d", Removed);
+                }
+                else
+                {
+                    PublishResult("no test bots to clear");
+                }
+            }
+        }
+    }
+
+    void GameThreadTick() noexcept
+    {
+        const bool bSpawnRequested = GSpawnOneRequested.exchange(false, std::memory_order_acq_rel);
+        const bool bClearRequested = GClearRequested.exchange(false, std::memory_order_acq_rel);
+        if (!bSpawnRequested && !bClearRequested)
+            return;
+
+        __try
+        {
+            GameThreadTickUnsafe(bSpawnRequested, bClearRequested);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            GGuiBotCommandActive = false;
+            PublishExceptionResult(bSpawnRequested, bClearRequested);
+        }
+    }
 }

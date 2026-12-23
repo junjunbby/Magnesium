@@ -10,6 +10,7 @@
 #include "../Public/AutoHosting.h"
 #include "../Public/Configuration.h"
 #include "../Public/DiagLog.h"
+#include "../Public/BotTest.h"
 #include "../Public/Events.h"
 #include "../Public/Misc.h"
 #include "../Public/PlayerLoadout.h"
@@ -4795,6 +4796,7 @@ void GUI::SafeZoneMapGameTick()
     ABuildingSMActor::TickSavedTrapAttachments();
     AFortPlayerPawnAthena::TickPendingPlayerMapIcons();
     DiagLog::TickGameThread();
+    BotTest::GameThreadTick();
 }
 
 bool GameTextureBridge::ExtractToRGBA(const UTexture2D* Texture, std::vector<unsigned char>& RGBA,
@@ -12519,6 +12521,73 @@ void GUI::Init()
                 if (ImGui::Button("Apply Bot Name", ImVec2(Width, Height)))
                 {
                     FConfiguration::BotName = BotNameBuffer;
+                }
+            }
+
+            EndSectionBody();
+
+            SectionHeader("Diagnostics", SectionWidth);
+            BeginSectionBody();
+
+            AtomicCheckbox("Verbose Diag", FConfiguration::bVerboseDiag);
+
+            static std::string BotTestStatus;
+            static std::chrono::high_resolution_clock::time_point BotTestStatusTime{};
+            std::string NewBotTestResult;
+            if (BotTest::TakeResult(NewBotTestResult))
+            {
+                BotTestStatus = NewBotTestResult;
+                BotTestStatusTime = std::chrono::high_resolution_clock::now();
+            }
+
+            if (ImGui::Button("Spawn Bot", ImVec2(Width, Height)))
+            {
+                try
+                {
+                    BotTestStatus = "spawning bot...";
+                    BotTestStatusTime = std::chrono::high_resolution_clock::now();
+                    BotTest::RequestSpawnOne();
+                }
+                catch (...)
+                {
+                    BotTestStatus = "bot spawn failed: request error";
+                    BotTestStatusTime = std::chrono::high_resolution_clock::now();
+                }
+            }
+
+            if (ImGui::Button("Clear Bots", ImVec2(Width, Height)))
+            {
+                try
+                {
+                    BotTestStatus = "clearing test bots...";
+                    BotTestStatusTime = std::chrono::high_resolution_clock::now();
+                    BotTest::RequestClear();
+                }
+                catch (...)
+                {
+                    BotTestStatus = "clear bots failed: request error";
+                    BotTestStatusTime = std::chrono::high_resolution_clock::now();
+                }
+            }
+
+            if (!BotTestStatus.empty())
+            {
+                const auto Elapsed = std::chrono::duration_cast<std::chrono::seconds>(
+                    std::chrono::high_resolution_clock::now() - BotTestStatusTime).count();
+                if (Elapsed < 8)
+                {
+                    const bool bOk = BotTestStatus == "bot spawned" ||
+                        BotTestStatus.rfind("bots cleared", 0) == 0 ||
+                        BotTestStatus.rfind("no test bots", 0) == 0 ||
+                        BotTestStatus.rfind("spawning", 0) == 0 ||
+                        BotTestStatus.rfind("clearing", 0) == 0;
+                    const ImVec4 StatusColor = bOk ? ImVec4(0.35f, 0.90f, 0.45f, 1.f)
+                        : ImVec4(1.f, 0.32f, 0.28f, 1.f);
+                    ImGui::TextColored(StatusColor, "%s", BotTestStatus.c_str());
+                }
+                else
+                {
+                    BotTestStatus.clear();
                 }
             }
 
