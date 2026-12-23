@@ -20,13 +20,13 @@ jobs:
 
       - name: Build Release x64
         shell: cmd
-        run: msbuild Magnesium\Magnesium.sln /p:Configuration=Release /p:Platform=x64 /m /v:m
+        run: msbuild Magnesium.sln /p:Configuration=Release /p:Platform=x64 /m /v:m
 
       - name: Collect Magnesium.dll
         shell: pwsh
         run: |
           $dll = Get-ChildItem -Path . -Recurse -Filter Magnesium.dll |
-            Where-Object { $_.FullName -notmatch '\\obj\\' } |
+            Where-Object { $_.Directory.Name -ne 'obj' } |
             Select-Object -First 1
           if (-not $dll) { throw "Magnesium.dll not found" }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
