@@ -11008,9 +11008,9 @@ namespace
         const double AngleDegrees = static_cast<double>((SpawnIndex % 24) * 15);
         const double AngleRadians = AngleDegrees * 3.14159265358979323846 / 180.0;
         const double Radius = 260.0 + static_cast<double>((SpawnIndex / 24) % 8) * 120.0;
-        const FVector SpawnLocation(BaseLocation.X + std::cos(AngleRadians) * Radius,
+        FVector SpawnLocation(BaseLocation.X + std::cos(AngleRadians) * Radius,
             BaseLocation.Y + std::sin(AngleRadians) * Radius, BaseLocation.Z);
-        const FRotator SpawnRotation(0.0, AngleDegrees, 0.0);
+        FRotator SpawnRotation(0.0, AngleDegrees, 0.0);
 
         FBotSpawnInvocationContext Context{};
         Context.World = World;
