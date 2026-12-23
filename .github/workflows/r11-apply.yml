@@ -1,0 +1,22 @@
+name: R11 Apply
+on: workflow_dispatch
+permissions:
+  contents: write
+jobs:
+  apply:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply R11 patch
+        run: |
+          cat .github/r11.xz.* | base64 -d | xz -d > /tmp/r11.patch
+          git apply --check /tmp/r11.patch
+          git apply /tmp/r11.patch
+          rm -f .github/r11.xz.* .github/workflows/r11-apply.yml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "R11: add Living World boss discovery and config"
+          git push origin HEAD:main
