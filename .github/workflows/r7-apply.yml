@@ -22,7 +22,7 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add SDK/AthenaAI.h SDK/Includes.h Magnesium/FortniteGame/Public/FortGameStateAthena.h Magnesium/FortniteGame/Private/FortGameMode.cpp
-          git add -A .github/r7.patch .github/r7.patch.b64 .github/workflows/r7-apply.yml
+          git add -A .github/r7.patch.b64 .github/workflows/r7-apply.yml
           if git diff --cached --quiet; then
             echo "No changes to commit"
             exit 0
