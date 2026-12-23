@@ -83,6 +83,28 @@ namespace AutoHosting
             return It != Parent.end() && It->is_object() ? *It : Empty;
         }
 
+        std::string ClampJoinerAsset(const std::string& Value)
+        {
+            constexpr size_t MaxAssetPathLength = 256;
+            std::string Result;
+            Result.reserve((std::min)(Value.size(), MaxAssetPathLength));
+
+            for (const unsigned char Character : Value)
+            {
+                if (Result.size() >= MaxAssetPathLength)
+                    break;
+                if (Character < 0x20 || Character > 0x7E)
+                    continue;
+                Result.push_back(static_cast<char>(Character));
+            }
+
+            while (!Result.empty() && Result.front() == ' ')
+                Result.erase(Result.begin());
+            while (!Result.empty() && Result.back() == ' ')
+                Result.pop_back();
+            return Result;
+        }
+
         bool TryReadFiniteNumber(const nlohmann::json& Object, const char* Key, double& Value)
         {
             const auto It = Object.find(Key);
@@ -667,6 +689,14 @@ namespace AutoHosting
                 { "traps_amount", FConfiguration::TrapsAmount.load(std::memory_order_acquire) }
             };
 
+            Preferences["loadout"]["joiner"] = {
+                { "enabled", FConfiguration::bJoinerCosmetics.load(std::memory_order_acquire) },
+                { "skin", FConfiguration::JoinerSkin },
+                { "backpack", FConfiguration::JoinerBackpack },
+                { "pickaxe", FConfiguration::JoinerPickaxe },
+                { "emote", FConfiguration::JoinerEmote }
+            };
+
             Preferences["respawns"] = {
                 { "enabled", FConfiguration::bForceRespawns.load(std::memory_order_acquire) },
                 { "storm_respawns", FConfiguration::PermanentRespawn.load(std::memory_order_acquire) },
@@ -1038,6 +1068,14 @@ namespace AutoHosting
             FConfiguration::TrapsAmount.store((std::max)(0, ReadInt(Loadout, "traps_amount", 6)),
                 std::memory_order_release);
 
+            const auto& Joiner = ReadObject(Loadout, "joiner");
+            FConfiguration::bJoinerCosmetics.store(ReadBool(Joiner, "enabled", false),
+                std::memory_order_release);
+            FConfiguration::JoinerSkin = ClampJoinerAsset(ReadString(Joiner, "skin"));
+            FConfiguration::JoinerBackpack = ClampJoinerAsset(ReadString(Joiner, "backpack"));
+            FConfiguration::JoinerPickaxe = ClampJoinerAsset(ReadString(Joiner, "pickaxe"));
+            FConfiguration::JoinerEmote = ClampJoinerAsset(ReadString(Joiner, "emote"));
+
             const auto& Respawns = ReadObject(Preferences, "respawns");
             FConfiguration::bForceRespawns.store(ReadBool(Respawns, "enabled", false),
                 std::memory_order_release);
@@ -1319,6 +1357,11 @@ namespace AutoHosting
         FConfiguration::LateGameZone.store(FConfiguration::IsS27() ? 1 : 4,
             std::memory_order_release);
         FConfiguration::bLategameJoin.store(false, std::memory_order_release);
+        FConfiguration::bJoinerCosmetics.store(false, std::memory_order_release);
+        FConfiguration::JoinerSkin.clear();
+        FConfiguration::JoinerBackpack.clear();
+        FConfiguration::JoinerPickaxe.clear();
+        FConfiguration::JoinerEmote.clear();
         FConfiguration::bPlayerBots.store(false, std::memory_order_release);
         FConfiguration::BotCount.store(0, std::memory_order_release);
         FConfiguration::bAutoDump.store(false, std::memory_order_release);

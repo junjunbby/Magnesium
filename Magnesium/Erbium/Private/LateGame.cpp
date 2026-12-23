@@ -14,6 +14,7 @@
 #include "../../FortniteGame/Public/BattleRoyaleGamePhaseLogic.h"
 #include "../../FortniteGame/Public/CustomSafeZoneRuntime.h"
 #include "../../Engine/Public/NetDriver.h"
+#include "../Support/Public/VersionFeatureAdapter.h"
 
 #include <random>
 #include <chrono>
@@ -2730,6 +2731,7 @@ namespace
     UObject* GLateJoinMatchToken = nullptr;
     std::unordered_set<AFortPlayerControllerAthena*> GLateJoinSeen;
     std::unordered_set<AFortPlayerControllerAthena*> GLateJoinMatsGranted;
+    std::unordered_set<AFortPlayerControllerAthena*> GLateJoinCosmeticsApplied;
     std::vector<FLateJoinPending> GLateJoinPending;
     ULONGLONG GLateJoinLastStateLogMs = 0;
 
@@ -2756,12 +2758,284 @@ namespace
         DiagLog::WriteLine("%s", Line);
     }
 
+    bool IsJoinerCosmeticsLogEnabled()
+    {
+        return FConfiguration::bVerboseDiag.load(std::memory_order_acquire);
+    }
+
+    void WriteJoinerCosmeticsLog(const char* Format, ...)
+    {
+        if (!IsJoinerCosmeticsLogEnabled())
+            return;
+
+        char Line[768]{};
+        va_list Args;
+        va_start(Args, Format);
+        vsnprintf_s(Line, sizeof(Line), _TRUNCATE, Format, Args);
+        va_end(Args);
+        if (!Line[0])
+            return;
+
+        SDK::DbgLog("%s\n", Line);
+        DiagLog::WriteLine("%s", Line);
+    }
+
     void ResetLateJoinMatchState()
     {
         GLateJoinSeen.clear();
         GLateJoinMatsGranted.clear();
+        GLateJoinCosmeticsApplied.clear();
         GLateJoinPending.clear();
         GLateJoinLastStateLogMs = 0;
+    }
+
+    UObject* JoinerFindAsset(const char* AssetPath, const UClass* AssetClass)
+    {
+        if (!AssetPath || !*AssetPath || !AssetClass)
+            return nullptr;
+
+        const size_t Length = strlen(AssetPath);
+        if (Length == 0 || Length > 256)
+            return nullptr;
+
+        wchar_t WidePath[260]{};
+        for (size_t Index = 0; Index < Length; ++Index)
+            WidePath[Index] = static_cast<unsigned char>(AssetPath[Index]);
+
+        UObject* Result = nullptr;
+        __try
+        {
+            Result = const_cast<UObject*>(SDK::FindObject(WidePath, AssetClass));
+            if (Result && (!IsUsableLateGameObject(Result) || !Result->IsA(AssetClass)))
+                Result = nullptr;
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER)
+        {
+            Result = nullptr;
+        }
+        return Result;
+    }
+
+    UCustomCharacterPart* JoinerGetBackpackPart(UAthenaCharacterPartItemDefinition* Backpack)
+    {
+        if (!Backpack || !Backpack->HasCharacterParts())
+            return nullptr;
+
+        auto& Parts = Backpack->CharacterParts;
+        if (Parts.Num() <= 0 || Parts.Num() > 64 || !Parts.Data || !SDK::MemReadable(
+                Parts.Data, static_cast<size_t>(Parts.Num()) * sizeof(UCustomCharacterPart*)))
+        {
+            return nullptr;
+        }
+
+        for (int32 Index = 0; Index < Parts.Num(); ++Index)
+        {
+            UCustomCharacterPart* Part = Parts[Index];
+            if (!IsUsableLateGameObject((UObject*)Part) || !Part->HasCharacterPartType())
+                continue;
+            if (Part->CharacterPartType == 3)
+                return Part;
+        }
+        return nullptr;
+    }
+
+    void ApplyJoinerCosmeticsOnce(AFortPlayerControllerAthena* Controller,
+        AFortPlayerPawnAthena* Pawn, const std::string& PlayerName)
+    {
+        if (!FConfiguration::bJoinerCosmetics.load(std::memory_order_acquire) ||
+            !IsUsableLateGameObject((UObject*)Controller) ||
+            !IsUsableLateGameObject((UObject*)Pawn) ||
+            GLateJoinCosmeticsApplied.contains(Controller))
+        {
+            return;
+        }
+        GLateJoinCosmeticsApplied.insert(Controller);
+
+        AFortPlayerStateAthena* PlayerState =
+            IsUsableLateGameObject((UObject*)Controller->PlayerState)
+            ? (AFortPlayerStateAthena*)Controller->PlayerState : nullptr;
+        if (!PlayerState)
+        {
+            WriteJoinerCosmeticsLog("[Cosmetics] join failed reason=no_player_state");
+            return;
+        }
+
+        const std::string SkinPath = FConfiguration::JoinerSkin;
+        const std::string BackpackPath = FConfiguration::JoinerBackpack;
+        const std::string PickaxePath = FConfiguration::JoinerPickaxe;
+        const std::string EmotePath = FConfiguration::JoinerEmote;
+
+        if (SkinPath.empty())
+        {
+            WriteJoinerCosmeticsLog("[Cosmetics] join skipped reason=no_skin");
+            return;
+        }
+
+        auto Character = VersionFeatureAdapter::ResolveCharacterSkin(SkinPath.c_str(),
+            EPlayerAICosmeticLoadPolicy::AllowSynchronousLoad);
+        if (!Character)
+        {
+            Character = (UAthenaCharacterItemDefinition*)JoinerFindAsset(
+                SkinPath.c_str(), UAthenaCharacterItemDefinition::StaticClass());
+        }
+        if (!Character || !Character->HasHeroDefinition() || !Character->HeroDefinition)
+        {
+            WriteJoinerCosmeticsLog("[Cosmetics] join failed reason=skin_asset_missing");
+            return;
+        }
+
+        UAthenaCharacterPartItemDefinition* Backpack = nullptr;
+        UCustomCharacterPart* BackpackPart = nullptr;
+        if (!BackpackPath.empty())
+        {
+            Backpack = (UAthenaCharacterPartItemDefinition*)JoinerFindAsset(
+                BackpackPath.c_str(), UAthenaCharacterPartItemDefinition::StaticClass());
+            if (!Backpack)
+            {
+                WriteJoinerCosmeticsLog("[Cosmetics] join failed reason=backpack_asset_missing");
+                return;
+            }
+            BackpackPart = JoinerGetBackpackPart(Backpack);
+            if (!BackpackPart)
+            {
+                WriteJoinerCosmeticsLog("[Cosmetics] join failed reason=backpack_part_missing");
+                return;
+            }
+        }
+
+        UAthenaPickaxeItemDefinition* Pickaxe = nullptr;
+        if (!PickaxePath.empty())
+        {
+            Pickaxe = (UAthenaPickaxeItemDefinition*)JoinerFindAsset(
+                PickaxePath.c_str(), UAthenaPickaxeItemDefinition::StaticClass());
+            if (!Pickaxe || !Pickaxe->HasWeaponDefinition() || !Pickaxe->WeaponDefinition)
+            {
+                WriteJoinerCosmeticsLog("[Cosmetics] join failed reason=pickaxe_asset_missing");
+                return;
+            }
+        }
+
+        UObject* Emote = nullptr;
+        if (!EmotePath.empty())
+        {
+            Emote = JoinerFindAsset(EmotePath.c_str(), UAthenaDanceItemDefinition::StaticClass());
+            if (!Emote)
+            {
+                WriteJoinerCosmeticsLog("[Cosmetics] join failed reason=emote_asset_missing");
+                return;
+            }
+        }
+
+        if (!VersionFeatureAdapter::ApplyCharacterSkin(PlayerState, Pawn, Character,
+                EPlayerAICosmeticLoadPolicy::AllowSynchronousLoad))
+        {
+            WriteJoinerCosmeticsLog("[Cosmetics] join failed reason=skin_apply_failed");
+            return;
+        }
+
+        bool bWroteCosmeticLoadout = false;
+        if (Controller->HasCosmeticLoadoutPC())
+        {
+            if (Backpack)
+            {
+                Controller->CosmeticLoadoutPC.Backpack = Backpack;
+                bWroteCosmeticLoadout = true;
+            }
+            if (Pickaxe)
+            {
+                Controller->CosmeticLoadoutPC.Pickaxe = Pickaxe;
+                bWroteCosmeticLoadout = true;
+            }
+        }
+        if (Controller->HasCustomizationLoadout())
+        {
+            if (Backpack)
+            {
+                Controller->CustomizationLoadout.Backpack = Backpack;
+                bWroteCosmeticLoadout = true;
+            }
+            if (Pickaxe)
+            {
+                Controller->CustomizationLoadout.Pickaxe = Pickaxe;
+                bWroteCosmeticLoadout = true;
+            }
+        }
+        if (bWroteCosmeticLoadout)
+        {
+            VersionFeatureAdapter::MarkReplicatedPropertyDirty(Controller, L"CosmeticLoadoutPC");
+            VersionFeatureAdapter::MarkReplicatedPropertyDirty(Controller, L"CustomizationLoadout");
+            Controller->ForceNetUpdate();
+        }
+
+        if (Backpack)
+        {
+            auto ChoosePartFn = Pawn->GetFunction("ServerChoosePart");
+            if (!ChoosePartFn || !IsUsableLateGameObject((UObject*)ChoosePartFn))
+            {
+                WriteJoinerCosmeticsLog("[Cosmetics] join failed reason=backpack_not_supported");
+                return;
+            }
+            Pawn->ServerChoosePart(3, BackpackPart);
+            if (auto Reinitialized = Pawn->GetFunction("OnCharacterPartsReinitialized"))
+                VersionFeatureAdapter::SafeCallNoArgs(Pawn, Reinitialized);
+            if (auto OnRepParts = PlayerState->GetFunction("OnRep_CharacterParts"))
+                VersionFeatureAdapter::SafeCallNoArgs(PlayerState, OnRepParts);
+            PlayerState->ForceNetUpdate();
+            Pawn->ForceNetUpdate();
+            Controller->ForceNetUpdate();
+        }
+
+        if (Pickaxe)
+        {
+            AFortInventory* Inventory = Controller->WorldInventory;
+            if (!Inventory)
+            {
+                WriteJoinerCosmeticsLog("[Cosmetics] join failed reason=no_inventory");
+                return;
+            }
+
+            std::vector<FGuid> OldPickaxeGuids;
+            auto& Entries = Inventory->Inventory.ReplicatedEntries;
+            for (int32 Index = 0; Index < Entries.Num(); ++Index)
+            {
+                auto& Entry = Entries.Get(Index, FFortItemEntry::Size());
+                if (Entry.ItemDefinition &&
+                    Entry.ItemDefinition->ItemType == EFortItemType::GetWeaponHarvest())
+                {
+                    OldPickaxeGuids.push_back(Entry.ItemGuid);
+                }
+            }
+            for (const auto& Guid : OldPickaxeGuids)
+                Inventory->Remove(Guid);
+
+            if (!Inventory->GiveItem(Pickaxe->WeaponDefinition))
+            {
+                WriteJoinerCosmeticsLog("[Cosmetics] join failed reason=pickaxe_give_failed");
+                return;
+            }
+
+            FGuid NewPickaxeGuid{};
+            bool bFoundNewPickaxe = false;
+            for (int32 Index = Entries.Num() - 1; Index >= 0; --Index)
+            {
+                auto& Entry = Entries.Get(Index, FFortItemEntry::Size());
+                if (Entry.ItemDefinition == Pickaxe->WeaponDefinition)
+                {
+                    NewPickaxeGuid = Entry.ItemGuid;
+                    bFoundNewPickaxe = true;
+                    break;
+                }
+            }
+            if (bFoundNewPickaxe)
+                Controller->ServerExecuteInventoryItem(NewPickaxeGuid);
+            Controller->ForceNetUpdate();
+        }
+
+        if (Emote)
+            VersionFeatureAdapter::PlayEmote(Controller, Emote);
+
+        WriteJoinerCosmeticsLog("[Cosmetics] join ok player=%s skin=%s",
+            PlayerName.c_str(), SkinPath.c_str());
     }
 
     std::string SanitizeLateJoinName(std::string Name)
@@ -3142,6 +3416,8 @@ namespace
 
             if (!bRemove && Pawn)
             {
+                ApplyJoinerCosmeticsOnce(Controller, Pawn, Pending.PlayerName);
+
                 AFortSafeZoneIndicator* AttemptIndicator =
                     ResolveLateJoinIndicator(GameMode, GameState, PhaseLogic);
                 if (!AttemptIndicator && AFortGameMode::EnsureLateGameSafeZoneStarted(GameMode))

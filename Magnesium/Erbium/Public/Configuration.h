@@ -175,6 +175,12 @@ struct FConfiguration
     static inline std::atomic_int BotShield{ 21 };
     static inline std::atomic_bool bHasPickaxe{ true };
 
+    static inline std::atomic_bool bJoinerCosmetics{ false };
+    static inline std::string JoinerSkin;
+    static inline std::string JoinerBackpack;
+    static inline std::string JoinerPickaxe;
+    static inline std::string JoinerEmote;
+
     static inline std::atomic_bool bLateGame{ true };
     static inline std::atomic_bool bLategameJoin{ false };
     static inline std::atomic_int LateGameZone{ 4 }; // default starting zone; Season 27 selects its version-specific phase in the GUI

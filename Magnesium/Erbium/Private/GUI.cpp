@@ -12305,6 +12305,49 @@ void GUI::Init()
 
             EndSectionBody();
 
+            SectionHeader("Joiner Cosmetics", SectionWidth);
+            BeginSectionBody();
+
+            static char JoinerSkinBuffer[256] = { 0 };
+            static char JoinerBackpackBuffer[256] = { 0 };
+            static char JoinerPickaxeBuffer[256] = { 0 };
+            static bool bJoinerBuffersInitialized = false;
+            static unsigned int JoinerBufferResetGeneration = GPreferenceEditorGeneration;
+
+            if (JoinerBufferResetGeneration != GPreferenceEditorGeneration)
+            {
+                JoinerSkinBuffer[0] = '\0';
+                JoinerBackpackBuffer[0] = '\0';
+                JoinerPickaxeBuffer[0] = '\0';
+                bJoinerBuffersInitialized = false;
+                JoinerBufferResetGeneration = GPreferenceEditorGeneration;
+            }
+
+            if (!bJoinerBuffersInitialized)
+            {
+                strncpy_s(JoinerSkinBuffer, sizeof(JoinerSkinBuffer),
+                    FConfiguration::JoinerSkin.c_str(), _TRUNCATE);
+                strncpy_s(JoinerBackpackBuffer, sizeof(JoinerBackpackBuffer),
+                    FConfiguration::JoinerBackpack.c_str(), _TRUNCATE);
+                strncpy_s(JoinerPickaxeBuffer, sizeof(JoinerPickaxeBuffer),
+                    FConfiguration::JoinerPickaxe.c_str(), _TRUNCATE);
+                bJoinerBuffersInitialized = true;
+            }
+
+            AtomicCheckbox("Joiner Cosmetics", FConfiguration::bJoinerCosmetics);
+            ImGui::BeginDisabled(!FConfiguration::bJoinerCosmetics.load(std::memory_order_acquire));
+            ImGui::PushItemWidth(Width);
+            if (ImGui::InputText("Skin", JoinerSkinBuffer, sizeof(JoinerSkinBuffer)))
+                FConfiguration::JoinerSkin = JoinerSkinBuffer;
+            if (ImGui::InputText("Backpack", JoinerBackpackBuffer, sizeof(JoinerBackpackBuffer)))
+                FConfiguration::JoinerBackpack = JoinerBackpackBuffer;
+            if (ImGui::InputText("Pickaxe", JoinerPickaxeBuffer, sizeof(JoinerPickaxeBuffer)))
+                FConfiguration::JoinerPickaxe = JoinerPickaxeBuffer;
+            ImGui::PopItemWidth();
+            ImGui::EndDisabled();
+
+            EndSectionBody();
+
             if (FConfiguration::bLateGame)
             {
             ImGui::BeginDisabled(bLaunchCommitted);
