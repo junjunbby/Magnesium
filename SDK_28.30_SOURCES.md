@@ -1,9 +1,9 @@
 # Fortnite 28.30 (Chapter 5 Season 1) – Quellen für Bot-/Boss-SDK-Daten
 
-Stand: R12, 2026-12-23. Ziel-Build: `++Fortnite+Release-28.30-CL-31511038`
+Stand: R13, 2026-12-23. Ziel-Build: `++Fortnite+Release-28.30-CL-31511038`
 (Windows, UE 5.5, Release 2024-02-22).
 
-Diese Datei dokumentiert öffentliche Quellen für die in R12 gesuchten
+Diese Datei dokumentiert öffentliche Quellen für die in R12/R13 gesuchten
 Signaturen und Offsets. Vertrauensgrad:
 
 - **belegt**: Quelle nennt den Build 28.30 / CL 31511038 und enthält die Angabe direkt.
@@ -22,6 +22,42 @@ Signaturen und Offsets. Vertrauensgrad:
   Feld-Offsets, Funktionssignaturen und Funktions-RVAs.
 - **Build-Bestätigung**: Build-Archive führen `28.30-CL-31511038` als
   Chapter-5-Season-1-Release vom 2024-02-22 (z. B. FortForge, Aorux01/all-fortnite-builds).
+
+### 0. `UAthenaAIServicePlayerBots::SpawnAI` (R13, erster Spawn-Pfad)
+
+- **Status 28.30: belegt.**
+- `FortniteAI_classes.h`, Zeile 6063–6217:
+  `struct UAthenaAIServicePlayerBots : UAthenaAIService`, Größe `0x12f0`,
+  geerbt `0x78`.
+- Exakte Signatur (Zeile 6205):
+  `APawn* SpawnAI(FVector& InSpawnLocation, FRotator& InSpawnRotation,
+  UFortAthenaAISpawnerDataComponentList* AISpawnerComponentList)`
+  Flags: `Final|RequiredAPI|Native|Public|HasOutParms|HasDefaults|BlueprintCallable`,
+  RVA `@ game+0x9da1c68`.
+- **Parameter in Reihenfolge und Größe**:
+  1. `InSpawnLocation` – `FVector&` – `0x18` Bytes (`HasOutParms`)
+  2. `InSpawnRotation` – `FRotator&` – `0x18` Bytes (`HasOutParms`)
+  3. `AISpawnerComponentList` – `UFortAthenaAISpawnerDataComponentList*` – `8` Bytes
+  - Rückgabe: `APawn*` – `8` Bytes.
+- **Service-Objekt**: `UAthenaAIServicePlayerBots`.
+  Belegte Fundwege aus demselben Dump:
+  1. `UWorld::AISystem` (`0x160`) → `UFortAISystem::AIServiceManager` (`0x210`,
+     `FortniteAI_classes.h` Zeile 990) → `UAthenaAIServiceManager::AIServices`
+     (`TArray<UAthenaAIService*>`, `0x50`, Zeilen 6282–6285) → Eintrag mit
+     Klasse `UAthenaAIServicePlayerBots`.
+  2. Statische Funktion `UAthenaAIBlueprintLibrary::GetAIServicePlayerBots(
+     UObject* WorldContextObject) -> UAthenaAIServicePlayerBots*`
+     (`FortniteAI_classes.h` Zeile 3275).
+  3. `AFortAthenaAIBotController::CachedAIServicePlayerBots` (`0x890`,
+     `FortniteAI_classes.h` Zeile 1815) an einem vorhandenen Bot-Controller.
+- **Umsetzung R13**: `SpawnAI` ist Pfad 1. Der Parameter-Buffer prüft exakt die
+  drei Namen und Größen sowie die Rückgabe (8 Bytes). Jede Abweichung führt
+  ohne Aufruf zu `[Bots] path=spawnai failed reason=layout_mismatch`; die
+  Report-Zeile enthält zusätzlich `sig=`, `buffer=` und `result=`. Ist der
+  Dienst über keinen der Wege
+  erreichbar, wird `[Bots] spawnai unavailable reason=service_not_found`
+  geloggt. Der Pfad `UFortServerBotManagerAthena::SpawnBot` entfällt als
+  Wrapper-Pfad; `RequestSpawn` bleibt Pfad 2, Reflection Pfad 3.
 
 ### 1. `UFortServerBotManagerAthena::SpawnBot`
 
@@ -126,10 +162,13 @@ Signaturen und Offsets. Vertrauensgrad:
 - **Nicht im 28.30-Dump**: `UAthenaAISystem::PlayerBotManager`,
   `AFortAthenaAIBotController::CachedBotManager` und alle Felder von
   `UFortServerBotManagerAthena`. Diese Regeln bleiben bei `0` (Laufzeitprüfung).
-- **Hinweis**: Der 28.30-Dump führt in `UAthenaAISystem` stattdessen
-  `AIServiceManager` (`0x210`). Die bestehende Regel `PlayerBotManager`
-  (nicht optional) ist damit auf 28.30 ein offener Punkt; R12 hat das
-  Spawn-Gate nicht geändert.
+- **R13-Korrektur**: `UAthenaAISystem::PlayerBotManager` ist im 28.30-Dump
+  nicht vorhanden und daher jetzt optional. Der 28.30-Dump führt stattdessen
+  `UFortAISystem::AIServiceManager` (`0x210`); die Regeln für
+  `AIServiceManager` (`0x210`), `UAthenaAIServiceManager::AIServices` (`0x50`)
+  und `UAthenaAIServicePlayerBots` (`DefaultAISpawnerDataComponentList`
+  `0x110`, `PlayerBots` `0xcf8`, `NonAthenaParticipantBots` `0xd08`) sind in
+  die Layout-Prüfung aufgenommen.
 
 ### 6. Boss-Klassenpfade `BP_AIBSD_PaprikaBoss_*_C`
 
@@ -153,14 +192,20 @@ Signaturen und Offsets. Vertrauensgrad:
 
 ## Fazit
 
-- **Belegt für 28.30**: `UAthenaAISpawner::RequestSpawn` (3 Parameter),
+- **Belegt für 28.30**: `UAthenaAIServicePlayerBots::SpawnAI` (3 Parameter,
+  Rückgabe `APawn*`), Service-Fundwege über `UFortAISystem::AIServiceManager`
+  (`0x210`) / `AIServices` (`0x50`), `AthenaAIBlueprintLibrary::GetAIServicePlayerBots`
+  und `CachedAIServicePlayerBots` (`0x890`), `UAthenaAISpawner::RequestSpawn`
+  (3 Parameter),
   `UAthenaAISpawnerDataComponentList` (Größe `0x88`, keine Felder),
   `UFortAthenaLivingWorldManager` (Größe `0xcb0`, `OnActorSpawned`, Spawn-API),
   Offsets `TeamIndex 0x10F1`, `SquadId 0x125C`, `PlayerNamePrivate 0x328`,
   `bIsABot 0x29A` sowie weitere Layout-Felder.
-- **Weiter offen**: `UFortServerBotManagerAthena::SpawnBot` (Klasse fehlt im
-  28.30-Dump), `UAthenaAISystem::PlayerBotManager` (im Dump nicht vorhanden)
-  und die Boss-Pfade `BP_AIBSD_PaprikaBoss_*_C`.
+- **Weiter offen**: Laufzeitverhalten von `SpawnAI` im 28.30-Spiel (ob der
+  Dienst im Match tatsächlich existiert und der Aufruf einen Bot erzeugt),
+  `UFortServerBotManagerAthena::SpawnBot` (Klasse fehlt im 28.30-Dump),
+  `UAthenaAISystem::PlayerBotManager` (im Dump nicht vorhanden) und die
+  Boss-Pfade `BP_AIBSD_PaprikaBoss_*_C`.
 - Für diese offenen Punkte bleibt JunJuns `Magnesium_BotSDK.txt` der belastbare
   Weg; die Laufzeitprüfung validiert weiterhin, statt zu raten.
 - Kein Spieltest möglich; Build-Prüfung über den Workflow.

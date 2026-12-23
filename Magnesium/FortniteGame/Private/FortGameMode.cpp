@@ -9051,6 +9051,16 @@ namespace
         int Spawned = 0;
         int Failed = 0;
         int Streak = 0;
+        int SpawnAiOk = 0;
+        int SpawnAiFail = 0;
+        int SpawnerOk = 0;
+        int SpawnerFail = 0;
+        int ReflectionOk = 0;
+        int ReflectionFail = 0;
+        UObject* AIService = nullptr;
+        std::string AIServiceSource;
+        bool bServiceLogged = false;
+        bool bServiceUnavailableLogged = false;
         bool bFailedTerminal = false;
         bool bIdentityBaselineDone = false;
         bool bIdentityGapLogged = false;
@@ -9076,6 +9086,7 @@ namespace
         bool bControllerOk = false;
         bool bPlayerStateOk = false;
         bool bWorldAISystemOk = false;
+        bool bServiceOk = false;
     };
 
     FBotSdkLayoutState GBotSdkLayoutState;
@@ -9092,6 +9103,16 @@ namespace
         GNativeBotsState.Spawned = 0;
         GNativeBotsState.Failed = 0;
         GNativeBotsState.Streak = 0;
+        GNativeBotsState.SpawnAiOk = 0;
+        GNativeBotsState.SpawnAiFail = 0;
+        GNativeBotsState.SpawnerOk = 0;
+        GNativeBotsState.SpawnerFail = 0;
+        GNativeBotsState.ReflectionOk = 0;
+        GNativeBotsState.ReflectionFail = 0;
+        GNativeBotsState.AIService = nullptr;
+        GNativeBotsState.AIServiceSource.clear();
+        GNativeBotsState.bServiceLogged = false;
+        GNativeBotsState.bServiceUnavailableLogged = false;
         GNativeBotsState.bFailedTerminal = false;
         GNativeBotsState.bIdentityBaselineDone = false;
         GNativeBotsState.bIdentityGapLogged = false;
@@ -9153,6 +9174,8 @@ namespace
         std::vector<std::string> LayoutMismatches;
         std::vector<std::string> ClassLines;
         std::vector<std::string> PathLines;
+        std::string ServiceLine = "service=nicht gefunden";
+        std::string PathCountersLine = "spawnai=0/0 spawner=0/0 reflection=0/0";
         std::vector<std::string> LivingWorldLines;
         std::string LivingWorldLastTickLine = "none";
         std::string LivingWorldStatusLine = "status=disabled";
@@ -9297,6 +9320,7 @@ namespace
         Append(GBotReportState.LivingWorldStatusLine);
 
         Append("[paths]");
+        Append(GBotReportState.ServiceLine);
         if (GBotReportState.PathLines.empty())
             Append("none");
         else
@@ -9304,6 +9328,7 @@ namespace
                 Append(Line);
 
         Append("[counters]");
+        Append(GBotReportState.PathCountersLine);
         Append("last_tick: " + GBotReportState.LastTickLine);
         Append("max_alive: " + std::to_string(GBotReportState.MaxAlive));
         Append("max_spawned: " + std::to_string(GBotReportState.MaxSpawned));
@@ -9352,6 +9377,8 @@ namespace
         GBotReportState.HeaderLines.clear();
         GBotReportState.ClassLines.clear();
         GBotReportState.PathLines.clear();
+        GBotReportState.ServiceLine = "service=nicht gefunden";
+        GBotReportState.PathCountersLine = "spawnai=0/0 spawner=0/0 reflection=0/0";
         GBotReportState.LivingWorldLines.clear();
         GBotReportState.LivingWorldLastTickLine = "none";
         GBotReportState.LivingWorldStatusLine = "status=disabled";
@@ -9490,6 +9517,17 @@ namespace
         BotReportFlush();
     }
 
+    void BotReportSetService(const std::string& Line)
+    {
+        GBotReportState.ServiceLine = BotReportSanitize(Line, 185);
+        BotReportFlush();
+    }
+
+    void BotReportSetPathCounters(const std::string& Line)
+    {
+        GBotReportState.PathCountersLine = BotReportSanitize(Line, 185);
+    }
+
     void BotReportAddIdentity(const std::string& Line)
     {
         GBotReportState.IdentityLines.push_back(BotReportSanitize(Line, 185));
@@ -9577,6 +9615,7 @@ namespace
         OutState.bControllerOk = true;
         OutState.bPlayerStateOk = true;
         OutState.bWorldAISystemOk = true;
+        OutState.bServiceOk = true;
 
         auto MarkClassFailed = [&OutState](const char* ClassName)
         {
@@ -9595,12 +9634,15 @@ namespace
                 OutState.bPlayerStateOk = false;
             else if (std::strcmp(ClassName, "UWorld") == 0)
                 OutState.bWorldAISystemOk = false;
+            else if (std::strcmp(ClassName, "UAthenaAIServicePlayerBots") == 0 ||
+                std::strcmp(ClassName, "UAthenaAIServiceManager") == 0)
+                OutState.bServiceOk = false;
         };
 
         const char* RequiredClasses[] = {
             "UFortServerBotManagerAthena", "UAthenaAISystem", "UFortAISystem",
             "UAthenaAISpawner", "AFortAthenaAIBotController", "AFortPlayerStateAthena",
-            "UWorld"
+            "UWorld", "UAthenaAIServicePlayerBots", "UAthenaAIServiceManager"
         };
         for (const char* WrapperName : RequiredClasses)
         {
@@ -9682,14 +9724,16 @@ namespace
 
         char Summary[256]{};
         std::snprintf(Summary, sizeof(Summary),
-            "[BotSDK] layout check manager=%d system=%d spawner=%d controller=%d playerstate=%d world_ai=%d",
+            "[BotSDK] layout check manager=%d system=%d spawner=%d controller=%d playerstate=%d world_ai=%d service=%d",
             OutState.bManagerOk ? 1 : 0, OutState.bSystemOk ? 1 : 0,
             OutState.bSpawnerOk ? 1 : 0, OutState.bControllerOk ? 1 : 0,
-            OutState.bPlayerStateOk ? 1 : 0, OutState.bWorldAISystemOk ? 1 : 0);
+            OutState.bPlayerStateOk ? 1 : 0, OutState.bWorldAISystemOk ? 1 : 0,
+            OutState.bServiceOk ? 1 : 0);
         WriteNativeBotsEventLog("%s", Summary);
         BotReportSetLayoutSummary(Summary);
         return OutState.bManagerOk && OutState.bSystemOk && OutState.bSpawnerOk &&
-            OutState.bControllerOk && OutState.bPlayerStateOk && OutState.bWorldAISystemOk;
+            OutState.bControllerOk && OutState.bPlayerStateOk &&
+            OutState.bWorldAISystemOk && OutState.bServiceOk;
     }
 
     void RunBotSdkLayoutCheck() noexcept
@@ -10882,6 +10926,90 @@ namespace
             return true;
         }
 
+        // R13: 28.30-CL-31511038 dump confirms this exact signature:
+        // APawn* SpawnAI(FVector& InSpawnLocation, FRotator& InSpawnRotation,
+        //     UFortAthenaAISpawnerDataComponentList* AISpawnerComponentList)
+        // Match names and sizes exactly; reject any other layout.
+        if (FunctionName == "spawnai")
+        {
+            bool bSeenLocation = false;
+            bool bSeenRotation = false;
+            bool bSeenList = false;
+            for (const auto& Param : Params.NameOffsetMap)
+            {
+                if (!(Param.PropertyFlags & CPF_Parm))
+                    continue;
+                if (Param.Offset > Params.Size || Param.ElementSize > Params.Size - Param.Offset)
+                {
+                    OutReason = "layout_mismatch";
+                    return false;
+                }
+                if (Param.PropertyFlags & CPF_ReturnParm)
+                {
+                    if (Param.ElementSize != sizeof(void*))
+                    {
+                        OutReason = "layout_mismatch";
+                        return false;
+                    }
+                    OutReturn.bFound = true;
+                    OutReturn.Offset = Param.Offset;
+                    OutReturn.Size = Param.ElementSize;
+                    OutReturn.Flags = Param.PropertyFlags;
+                    continue;
+                }
+
+                const std::string Name = Param.Name.c_str();
+                uint8* Dest = OutBuffer.data() + Param.Offset;
+                if (Name == "InSpawnLocation")
+                {
+                    if (Param.ElementSize != 0x18 || bSeenLocation ||
+                        !WriteVectorParam(Dest, Param.ElementSize, Context.SpawnLocation))
+                    {
+                        OutReason = "layout_mismatch";
+                        return false;
+                    }
+                    bSeenLocation = true;
+                }
+                else if (Name == "InSpawnRotation")
+                {
+                    if (Param.ElementSize != 0x18 || bSeenRotation ||
+                        !WriteRotatorParam(Dest, Param.ElementSize, Context.SpawnRotation))
+                    {
+                        OutReason = "layout_mismatch";
+                        return false;
+                    }
+                    bSeenRotation = true;
+                }
+                else if (Name == "AISpawnerComponentList")
+                {
+                    if (Param.ElementSize != sizeof(void*) || bSeenList)
+                    {
+                        OutReason = "layout_mismatch";
+                        return false;
+                    }
+                    if (!Context.ComponentList)
+                    {
+                        OutReason = "component_list_missing";
+                        return false;
+                    }
+                    void* Value = Context.ComponentList;
+                    std::memcpy(Dest, &Value, sizeof(void*));
+                    bSeenList = true;
+                }
+                else
+                {
+                    OutReason = "layout_mismatch";
+                    return false;
+                }
+            }
+            if (!OutReturn.bFound || !bSeenLocation || !bSeenRotation || !bSeenList)
+            {
+                OutReason = "layout_mismatch";
+                return false;
+            }
+            return true;
+        }
+
         for (const auto& Param : Params.NameOffsetMap)
         {
             if (!(Param.PropertyFlags & CPF_Parm))
@@ -11223,8 +11351,11 @@ namespace
 
     bool InvokeSpawnFunction(UObject* Object, UFunction* Function,
         const FBotSpawnInvocationContext& Context, const char* Path,
-        AFortGameStateAthena* GameState, std::string& OutReason)
+        AFortGameStateAthena* GameState, std::string& OutReason,
+        bool* OutBufferOk = nullptr)
     {
+        if (OutBufferOk)
+            *OutBufferOk = false;
         if (!IsSaneObject(Object) || !IsSaneObject(reinterpret_cast<UObject*>(Function)))
         {
             OutReason = "invalid_function";
@@ -11239,6 +11370,8 @@ namespace
             OutReason = PrepareReason.empty() ? "params_failed" : PrepareReason;
             return false;
         }
+        if (OutBufferOk)
+            *OutBufferOk = true;
 
         std::vector<AFortPlayerStateAthena*> BeforeStates;
         CollectBotStates(GameState, BeforeStates);
@@ -11331,6 +11464,165 @@ namespace
                 }
             }
         }
+        return nullptr;
+    }
+
+    bool IsPlayerBotsService(UObject* Object)
+    {
+        const UClass* ServiceClass = UAthenaAIServicePlayerBots::StaticClass();
+        return IsSaneObject(Object) && ServiceClass && Object->Class &&
+            Object->Class->IsA(ServiceClass);
+    }
+
+    UObject* FindAIServicePlayerBots(UWorld* World, AFortGameMode* GameMode,
+        AFortPlayerControllerAthena* HostController, FNativeBotsRuntimeState& State,
+        std::string& OutHow)
+    {
+        OutHow.clear();
+        if (IsPlayerBotsService(State.AIService))
+        {
+            OutHow = State.AIServiceSource;
+            return State.AIService;
+        }
+        State.AIService = nullptr;
+        State.AIServiceSource.clear();
+
+        auto Accept = [&](UObject* Service, const char* How) -> UObject*
+        {
+            if (!IsPlayerBotsService(Service))
+                return nullptr;
+            State.AIService = Service;
+            State.AIServiceSource = How ? How : "unknown";
+            OutHow = State.AIServiceSource;
+            if (!State.bServiceLogged)
+            {
+                State.bServiceLogged = true;
+                WriteNativeBotsEventLog("[Bots] service=gefunden how=%s", OutHow.c_str());
+                BotReportSetService(std::string("service=gefunden how=") + OutHow);
+            }
+            return Service;
+        };
+
+        // Path 1 (28.30 dump): UFortAISystem::AIServiceManager (0x210) ->
+        // UAthenaAIServiceManager::AIServices (0x50), match UAthenaAIServicePlayerBots.
+        if (GBotSdkLayoutState.bSystemOk && GBotSdkLayoutState.bWorldAISystemOk &&
+            GBotSdkLayoutState.bServiceOk)
+        {
+            UAthenaAISystem* AISystem = GetWorldAthenaAISystem(World);
+            if (IsSaneObject(reinterpret_cast<UObject*>(AISystem)) &&
+                AISystem->HasAIServiceManager())
+            {
+                UObject* ManagerObject = AISystem->AIServiceManager;
+                if (IsSaneObject(ManagerObject) &&
+                    ManagerObject->IsA(UAthenaAIServiceManager::StaticClass()))
+                {
+                    auto Manager = reinterpret_cast<UAthenaAIServiceManager*>(ManagerObject);
+                    if (Manager->HasAIServices())
+                    {
+                        auto& Services = Manager->AIServices;
+                        const int32 Count = Services.Num();
+                        if (Count > 0 && Count <= 64)
+                        {
+                            for (int32 Index = 0; Index < Count; ++Index)
+                            {
+                                UObject* Service = Services[Index];
+                                if (UObject* Found = Accept(Service, "aiservice_manager"))
+                                    return Found;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Path 2 (28.30 dump): static UAthenaAIBlueprintLibrary::GetAIServicePlayerBots(
+        //     UObject* WorldContextObject) -> UAthenaAIServicePlayerBots*
+        {
+            const UClass* LibraryClass = SDK::FindClass("AthenaAIBlueprintLibrary");
+            if (LibraryClass && SDK::MemReadable(LibraryClass, sizeof(UClass)))
+            {
+                UObject* Library = const_cast<UClass*>(LibraryClass)->GetDefaultObj();
+                UFunction* Function = Library ? Library->GetFunction("GetAIServicePlayerBots")
+                    : nullptr;
+                if (IsSaneObject(Library) &&
+                    IsSaneObject(reinterpret_cast<UObject*>(Function)))
+                {
+                    auto Params = Function->GetParamsNamed();
+                    constexpr uint64 CPF_Parm = 0x80;
+                    constexpr uint64 CPF_ReturnParm = 0x400;
+                    bool bSchemaOk = Params.Size >= 0x10 && Params.Size <= 0x40;
+                    bool bSeenWorld = false;
+                    bool bSeenReturn = false;
+                    uint32 ReturnOffset = 0;
+                    uint32 WorldOffset = 0;
+                    for (const auto& Param : Params.NameOffsetMap)
+                    {
+                        if (!(Param.PropertyFlags & CPF_Parm) ||
+                            Param.Offset > Params.Size ||
+                            Param.ElementSize > Params.Size - Param.Offset)
+                        {
+                            bSchemaOk = false;
+                            break;
+                        }
+                        if (Param.PropertyFlags & CPF_ReturnParm)
+                        {
+                            if (Param.ElementSize != sizeof(void*) || bSeenReturn ||
+                                Param.Name != "ReturnValue")
+                            {
+                                bSchemaOk = false;
+                                break;
+                            }
+                            bSeenReturn = true;
+                            ReturnOffset = Param.Offset;
+                            continue;
+                        }
+                        if (Param.Name != "WorldContextObject" ||
+                            Param.ElementSize != sizeof(void*) || bSeenWorld)
+                        {
+                            bSchemaOk = false;
+                            break;
+                        }
+                        bSeenWorld = true;
+                        WorldOffset = Param.Offset;
+                    }
+                    if (bSchemaOk && bSeenWorld && bSeenReturn)
+                    {
+                        std::vector<uint8> Buffer(Params.Size, 0);
+                        void* WorldContext = World;
+                        std::memcpy(Buffer.data() + WorldOffset, &WorldContext, sizeof(void*));
+                        if (InvokeBotSpawnGuarded(Library, Function, Buffer.data()))
+                        {
+                            void* Result = nullptr;
+                            std::memcpy(&Result, Buffer.data() + ReturnOffset, sizeof(void*));
+                            if (UObject* Found = Accept(reinterpret_cast<UObject*>(Result),
+                                    "blueprint_library"))
+                                return Found;
+                        }
+                    }
+                }
+            }
+        }
+
+        // Path 3 (28.30 dump): AFortAthenaAIBotController::CachedAIServicePlayerBots (0x890)
+        // on an existing bot controller.
+        if (GBotSdkLayoutState.bControllerOk && GBotSdkLayoutState.bServiceOk && GameMode &&
+            GameMode->HasAliveBots())
+        {
+            for (auto Actor : GameMode->AliveBots)
+            {
+                if (!IsSaneObject(reinterpret_cast<UObject*>(Actor)) ||
+                    !Actor->IsA(AFortAthenaAIBotController::StaticClass()))
+                    continue;
+                auto Controller = reinterpret_cast<AFortAthenaAIBotController*>(Actor);
+                if (!Controller->HasCachedAIServicePlayerBots())
+                    continue;
+                if (UObject* Found = Accept(Controller->CachedAIServicePlayerBots,
+                        "cached_bot_controller"))
+                    return Found;
+            }
+        }
+
+        BotReportSetService("service=nicht gefunden");
         return nullptr;
     }
 
@@ -11523,11 +11815,14 @@ namespace
         }
     }
 
-    void LogNativeBotPathResult(const char* Path, bool bOk, const std::string& Reason)
+    void LogNativeBotPathResult(const char* Path, const char* Signature,
+        const char* BufferStatus, bool bOk, const std::string& Reason)
     {
         char Line[512]{};
-        std::snprintf(Line, sizeof(Line), "[Bots] path=%s result=%s reason=%s",
-            Path ? Path : "unknown", bOk ? "ok" : "failed",
+        std::snprintf(Line, sizeof(Line),
+            "[Bots] path=%s sig=%s buffer=%s result=%s reason=%s",
+            Path ? Path : "unknown", Signature ? Signature : "none",
+            BufferStatus ? BufferStatus : "not_checked", bOk ? "ok" : "failed",
             Reason.empty() ? "unknown" : Reason.c_str());
         WriteNativeBotsEventLog("%s", Line);
         BotReportAddPath(Line);
@@ -11576,33 +11871,78 @@ namespace
         Context.SpawnRotation = SpawnRotation;
         Context.BotCustomizationData = GetBotCustomizationData(State);
 
-        // 1) Wrapper: UFortServerBotManagerAthena::SpawnBot
+        // 1) UAthenaAIServicePlayerBots::SpawnAI (28.30 dump)
         {
             bool bOk = false;
+            bool bBufferOk = false;
+            bool bBufferAttempted = false;
             std::string Reason;
             if (!kBotSdkDirectSpawnEnabled)
                 Reason = "direct_spawn_disabled";
-            else if (!GBotSdkLayoutState.bManagerOk)
+            else if (!GBotSdkLayoutState.bServiceOk || !GBotSdkLayoutState.bSystemOk ||
+                !GBotSdkLayoutState.bWorldAISystemOk)
                 Reason = "layout_mismatch";
-            else if (!IsSaneObject(BotManager))
-                Reason = "server_bot_manager_missing";
             else
             {
-                FBotSdkSpawnCandidate Candidate;
-                if (!TryBuildWrapperSpawnCandidate(BotManager, Candidate))
-                    Reason = "spawnbot_function_missing";
+                std::string ServiceSource;
+                UObject* Service = FindAIServicePlayerBots(World, GameMode, HostController,
+                    State, ServiceSource);
+                if (!IsSaneObject(Service))
+                {
+                    Reason = "service_not_found";
+                    if (!State.bServiceUnavailableLogged)
+                    {
+                        State.bServiceUnavailableLogged = true;
+                        WriteNativeBotsEventLog(
+                            "[Bots] spawnai unavailable reason=service_not_found");
+                    }
+                }
                 else
-                    bOk = InvokeSpawnFunction(Candidate.Object, Candidate.Function, Context,
-                        "wrapper", GameState, Reason);
+                {
+                    auto PlayerBotsService =
+                        reinterpret_cast<UAthenaAIServicePlayerBots*>(Service);
+                    UFunction* Function = PlayerBotsService->GetFunction("SpawnAI");
+                    if (!IsSaneObject(reinterpret_cast<UObject*>(Function)))
+                        Reason = "spawnai_function_missing";
+                    else
+                    {
+                        Context.ComponentList = GetAISpawnerComponentList(State, World);
+                        if (!Context.ComponentList &&
+                            PlayerBotsService->HasDefaultAISpawnerDataComponentList())
+                        {
+                            UObject* DefaultList =
+                                PlayerBotsService->DefaultAISpawnerDataComponentList;
+                            const UClass* ListClass = SDK::FindClass(
+                                "FortAthenaAISpawnerDataComponentList");
+                            if (IsSaneObject(DefaultList) && ListClass && DefaultList->Class &&
+                                DefaultList->Class->IsA(ListClass))
+                                Context.ComponentList = DefaultList;
+                        }
+                        bBufferAttempted = true;
+                        bOk = InvokeSpawnFunction(Service, Function, Context, "spawnai",
+                            GameState, Reason, &bBufferOk);
+                    }
+                }
             }
-            LogNativeBotPathResult("wrapper", bOk, Reason);
+            if (bBufferAttempted && !bBufferOk && Reason == "layout_mismatch")
+                WriteNativeBotsEventLog("[Bots] path=spawnai failed reason=layout_mismatch");
+            const char* BufferStatus = !bBufferAttempted ? "not_checked" :
+                (bBufferOk ? "ok" : "failed");
+            LogNativeBotPathResult("spawnai",
+                "SpawnAI(FVector&,FRotator&,List*)->APawn*", BufferStatus, bOk, Reason);
+            if (bOk)
+                ++State.SpawnAiOk;
+            else
+                ++State.SpawnAiFail;
             if (bOk)
                 return true;
         }
 
-        // 2) UAthenaAISpawner::RequestSpawn
+        // 2) UAthenaAISpawner::RequestSpawn (28.30 dump)
         {
             bool bOk = false;
+            bool bBufferOk = false;
+            bool bBufferAttempted = false;
             std::string Reason;
             if (!GBotSdkLayoutState.bSystemOk || !GBotSdkLayoutState.bSpawnerOk ||
                 !GBotSdkLayoutState.bWorldAISystemOk)
@@ -11627,13 +11967,21 @@ namespace
                         {
                             Context.Spawner = Spawner;
                             Context.ComponentList = GetAISpawnerComponentList(State, World);
+                            bBufferAttempted = true;
                             bOk = InvokeSpawnFunction(Spawner, Function, Context, "spawner",
-                                GameState, Reason);
+                                GameState, Reason, &bBufferOk);
                         }
                     }
                 }
             }
-            LogNativeBotPathResult("spawner", bOk, Reason);
+            const char* BufferStatus = !bBufferAttempted ? "not_checked" :
+                (bBufferOk ? "ok" : "failed");
+            LogNativeBotPathResult("spawner",
+                "RequestSpawn(List*,FTransform&,bool)->int32", BufferStatus, bOk, Reason);
+            if (bOk)
+                ++State.SpawnerOk;
+            else
+                ++State.SpawnerFail;
             if (bOk)
                 return true;
         }
@@ -11641,6 +11989,8 @@ namespace
         // 3) Reflection candidate
         {
             bool bOk = false;
+            bool bBufferOk = false;
+            bool bBufferAttempted = false;
             std::string Reason;
             if (!State.bDiscoveryDone)
             {
@@ -11661,11 +12011,18 @@ namespace
                 else
                 {
                     Context.Spawner = nullptr;
+                    bBufferAttempted = true;
                     bOk = InvokeSpawnFunction(Candidate.Object, Candidate.Function, Context,
-                        "reflection", GameState, Reason);
+                        "reflection", GameState, Reason, &bBufferOk);
                 }
             }
-            LogNativeBotPathResult("reflection", bOk, Reason);
+            const char* BufferStatus = !bBufferAttempted ? "not_checked" :
+                (bBufferOk ? "ok" : "failed");
+            LogNativeBotPathResult("reflection", "reflection", BufferStatus, bOk, Reason);
+            if (bOk)
+                ++State.ReflectionOk;
+            else
+                ++State.ReflectionFail;
             if (bOk)
                 return true;
         }
@@ -11980,6 +12337,13 @@ namespace
             ReportStatus = "unavailable";
         else if (Status == NativeBots::EStatus::Disabled)
             ReportStatus = "disabled";
+        char PathCounters[256]{};
+        std::snprintf(PathCounters, sizeof(PathCounters),
+            "spawnai ok=%d fail=%d spawner ok=%d fail=%d reflection ok=%d fail=%d",
+            GNativeBotsState.SpawnAiOk, GNativeBotsState.SpawnAiFail,
+            GNativeBotsState.SpawnerOk, GNativeBotsState.SpawnerFail,
+            GNativeBotsState.ReflectionOk, GNativeBotsState.ReflectionFail);
+        BotReportSetPathCounters(PathCounters);
         BotReportUpdateCounters(Alive, Requested, GNativeBotsState.Spawned,
             GNativeBotsState.Failed, GNativeBotsState.Streak, ReportStatus,
             bEmitTick || bJustFailed);

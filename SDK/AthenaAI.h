@@ -102,6 +102,39 @@ namespace SDK
         UFunction* FindAssignTeamFunction() const { return GetFunction("AssignTeam"); }
     };
 
+    class UAISubsystem : public UObject
+    {
+    };
+
+    class UAthenaAIService : public UObject
+    {
+    };
+
+    class UAthenaAIServicePlayerBots : public UAthenaAIService
+    {
+    public:
+        UCLASS_COMMON_MEMBERS(UAthenaAIServicePlayerBots);
+
+        // R13: 28.30 dump, FortniteAI_classes.h Zeile 6065 ff.
+        DEFINE_PROP(DefaultAISpawnerDataComponentList, UObject*);
+        DEFINE_PROP(PlayerBots, TArray<UObject*>);
+        DEFINE_PROP(NonAthenaParticipantBots, TArray<UObject*>);
+
+        // R13: 28.30 dump, FortniteAI_classes.h Zeile 6205:
+        // APawn* SpawnAI(FVector& InSpawnLocation, FRotator& InSpawnRotation,
+        //     UFortAthenaAISpawnerDataComponentList* AISpawnerComponentList)
+        DEFINE_FUNC(SpawnAI, AActor*);
+    };
+
+    class UAthenaAIServiceManager : public UAISubsystem
+    {
+    public:
+        UCLASS_COMMON_MEMBERS(UAthenaAIServiceManager);
+
+        // R13: 28.30 dump, FortniteAI_classes.h Zeile 6284.
+        DEFINE_PROP(AIServices, TArray<UObject*>);
+    };
+
     class UAthenaAISpawner : public UObject
     {
     public:
@@ -123,6 +156,9 @@ namespace SDK
         // Confirmed by Velora UAthenaAISystem::GetAISpawner (property lookup on the
         // class chain) and 21.00/current dumps.
         DEFINE_PROP(AISpawner, UAthenaAISpawner*);
+
+        // R13: 28.30 dump, FortniteAI_classes.h Zeile 990.
+        DEFINE_PROP(AIServiceManager, UObject*);
     };
 
     class UAthenaAISystem : public UFortAISystem
@@ -185,8 +221,17 @@ namespace SDK
             // present in the 28.30 dump, so it stays runtime-only.
             { "UAthenaAISystem", "PerceptionManager", 0x218, 0x8, 8, false },
             { "UAthenaAISystem", "AIPopulationTracker", 0x228, 0x8, 8, false },
-            { "UAthenaAISystem", "PlayerBotManager", 0, 0x8, 8, false },
+            // R13: PlayerBotManager is absent from the 28.30 dump; stay runtime-only.
+            { "UAthenaAISystem", "PlayerBotManager", 0, 0x8, 8, true },
             { "UFortAISystem", "AISpawner", 0x208, 0x8, 8, false },
+
+            // R13: UAthenaAIServicePlayerBots via AISystem -> AIServiceManager -> AIServices
+            // (28.30 dump, FortniteAI_classes.h Zeilen 990, 6065, 6282-6285, 6205).
+            { "UFortAISystem", "AIServiceManager", 0x210, 0x8, 8, false },
+            { "UAthenaAIServiceManager", "AIServices", 0x50, 0x10, 8, false },
+            { "UAthenaAIServicePlayerBots", "DefaultAISpawnerDataComponentList", 0x110, 0x8, 8, true },
+            { "UAthenaAIServicePlayerBots", "PlayerBots", 0xcf8, 0x10, 8, true },
+            { "UAthenaAIServicePlayerBots", "NonAthenaParticipantBots", 0xd08, 0x10, 8, true },
 
             // AFortAthenaAIBotController base fields and bot/team path (28.30 dump).
             // PlayerState/Pawn are inherited from AController; CachedBotManager is not
