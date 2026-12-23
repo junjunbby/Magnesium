@@ -9,6 +9,7 @@
 #include "../Public/Calendar.h"
 #include "../Public/AutoHosting.h"
 #include "../Public/Configuration.h"
+#include "../Public/DiagLog.h"
 #include "../Public/Events.h"
 #include "../Public/Misc.h"
 #include "../Public/PlayerLoadout.h"
@@ -4793,6 +4794,7 @@ void GUI::SafeZoneMapGameTick()
     TrickshotManager::GameThreadTick();
     ABuildingSMActor::TickSavedTrapAttachments();
     AFortPlayerPawnAthena::TickPendingPlayerMapIcons();
+    DiagLog::TickGameThread();
 }
 
 bool GameTextureBridge::ExtractToRGBA(const UTexture2D* Texture, std::vector<unsigned char>& RGBA,

@@ -10,6 +10,7 @@
 #include "../../Erbium/Public/ArenaTelemetry.h"
 #include "../../Erbium/Private/ArenaTelemetryPolicy.h"
 #include "../../Erbium/Public/Configuration.h"
+#include "../../Erbium/Public/DiagLog.h"
 #include "../Public/FortLootPackage.h"
 #include "../../Erbium/Public/Events.h"
 #include "../../Erbium/Public/LateGame.h"
@@ -21004,6 +21005,7 @@ cheat shortcmds <items/objects> - Lists all short names for cheat give/spawn
                 auto RecordSpawnFailure = [&](const wchar_t* Reason)
                     {
                         ++FailedCount;
+                        DiagLog::NoteBotSpawnFailed();
                         if (FirstFailure.empty() && Reason)
                             FirstFailure = Reason;
                     };
@@ -21342,6 +21344,7 @@ cheat shortcmds <items/objects> - Lists all short names for cheat give/spawn
                             : std::wstring()) + L")";
                     CallerController->ClientMessage(FString(Message.c_str()), FName(), 1.f);
                     ++SpawnedCount;
+                    DiagLog::NoteBotSpawned();
                 }
 
                 if (FailedCount > 0)

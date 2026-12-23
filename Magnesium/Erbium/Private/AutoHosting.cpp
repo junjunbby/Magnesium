@@ -602,6 +602,7 @@ namespace AutoHosting
                 { "bus_start_delay", FConfiguration::BusStartDelay.load(std::memory_order_acquire) },
                 { "bus_settings_user_override", FConfiguration::bBusSettingsUserOverride.load(std::memory_order_acquire) },
                 { "auto_dump", FConfiguration::bAutoDump.load(std::memory_order_acquire) },
+                { "verbose_diag", FConfiguration::bVerboseDiag.load(std::memory_order_acquire) },
                 { "use_custom_map", FConfiguration::bIsCustomMap.load(std::memory_order_acquire) },
                 { "one_kill_ends_game", FConfiguration::AutoEndGame.load(std::memory_order_acquire) },
                 { "show_trickshot_tab", FConfiguration::bEnableTrickshotTab.load(std::memory_order_acquire) },
@@ -750,6 +751,8 @@ namespace AutoHosting
             Match["bus_settings_user_override"] = FConfiguration::bBusSettingsUserOverride.load(
                     std::memory_order_acquire);
             Match["auto_dump"] = FConfiguration::bAutoDump.load(std::memory_order_acquire);
+            Match["verbose_diag"] = FConfiguration::bVerboseDiag.load(
+                    std::memory_order_acquire);
             Match["use_custom_map"] = FConfiguration::bIsCustomMap.load(std::memory_order_acquire);
             Match["one_kill_ends_game"] = FConfiguration::AutoEndGame.load(
                     std::memory_order_acquire);
@@ -938,6 +941,8 @@ namespace AutoHosting
             FConfiguration::bBusSettingsUserOverride.store(ReadBool(Match,
                     "bus_settings_user_override", false), std::memory_order_release);
             FConfiguration::bAutoDump.store(false, std::memory_order_release);
+            FConfiguration::bVerboseDiag.store(ReadBool(Match, "verbose_diag", false),
+                std::memory_order_release);
             FConfiguration::bIsCustomMap.store(ReadBool(Match, "use_custom_map", false),
                 std::memory_order_release);
             FConfiguration::AutoEndGame.store(ReadBool(Match, "one_kill_ends_game", false),

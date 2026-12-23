@@ -165,6 +165,7 @@ struct FConfiguration
     static inline std::atomic_bool bEventStarted{ false };
 
     static inline std::atomic_bool bAutoDump{ false };
+    static inline std::atomic_bool bVerboseDiag{ false };
 
     static inline std::string BotName = "Magnesium Bot ";
     static inline std::atomic_bool UseCustomBotNames{ false };
