@@ -20,7 +20,7 @@ jobs:
           fetch-depth: 0
       - name: Apply R3 patch
         run: |
-          cat .github/r3.part1.b64 .github/r3.part2.b64 .github/r3.part3.b64 | base64 -d > .github/r3.patch
+          base64 -d .github/r3.part1.b64 | gunzip > .github/r3.patch
           wc -c .github/r3.patch
           git apply --whitespace=nowarn .github/r3.patch
           git config user.name "github-actions[bot]"
