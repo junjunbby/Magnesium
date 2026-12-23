@@ -9179,7 +9179,7 @@ namespace
             return false;
 
         // Typical FField layout: FFieldClass* at +0x8, FFieldClass::Name (FName) at +0.
-        void* FieldClass = *reinterpret_cast<void**>(reinterpret_cast<const uint8*>(Field) + 0x8);
+        void* FieldClass = *reinterpret_cast<void* const*>(reinterpret_cast<const uint8*>(Field) + 0x8);
         if (!FieldClass || !SDK::MemReadable(FieldClass, 0x30))
             return false;
 
