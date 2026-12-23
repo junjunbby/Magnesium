@@ -9477,6 +9477,11 @@ namespace
         BotReportFlush();
     }
 
+    void BotReportAddIdentity(const char* Line)
+    {
+        BotReportAddIdentity(std::string(Line ? Line : ""));
+    }
+
     void BotReportUpdateCounters(int Alive, int Requested, int Spawned, int Failed,
         int Streak, const char* StatusText, bool bFlush)
     {
