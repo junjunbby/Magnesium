@@ -13,14 +13,12 @@ jobs:
       - name: Build and capture log
         shell: cmd
         continue-on-error: true
-        run: msbuild Magnesium.sln /p:Configuration=Release /p:Platform=x64 /m /v:m > build_fail.log 2>&1
+        run: msbuild Magnesium.sln /p:Configuration=Release /p:Platform=x64 /m /v:m > build_fail.txt 2>&1
       - name: Push build log to branch
         shell: pwsh
         run: |
-          if (Test-Path build_fail.log) {
-            git config user.name "github-actions[bot]"
-            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-            git add build_fail.log
-            git commit -m "ci: R17 build log [skip ci]"
-            git push origin HEAD:refs/heads/r17-buildlog --force
-          }
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -f build_fail.txt
+          git commit -m "ci: R17 build log [skip ci]"
+          git push origin HEAD:refs/heads/r17-buildlog --force
